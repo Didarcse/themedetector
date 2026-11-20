@@ -7,6 +7,7 @@ namespace App\Modules\Http\Curl;
 use App\Modules\Http\BoundedBodyCollector;
 use App\Modules\Http\BoundedHeaderCollector;
 use App\Modules\Http\Exceptions\HttpClientException;
+use App\Modules\Http\ResolvedDestination;
 use CurlHandle;
 
 /**
@@ -76,19 +77,29 @@ final readonly class NativeCurlAdapter implements CurlAdapterInterface
     /**
      * Execute a single HTTP GET request and return the raw exchange.
      *
-     * @param string $url       The absolute URL to request.
-     * @param int    $timeout   The total request timeout in seconds.
-     * @param string $userAgent The user agent to send with the request.
+     * @param string              $url         The absolute URL to request.
+     * @param int                 $timeout     The total request timeout in
+     *                                         seconds.
+     * @param string              $userAgent   The user agent to send with
+     *                                         the request.
+     * @param ResolvedDestination $destination The validated addresses to
+     *                                         pin for this request.
      *
      * @return CurlResponse The immutable raw cURL exchange.
      *
-     * @throws HttpClientException On invalid URL, cURL initialization,
-     *                             option, execution, or size-limit
-     *                             failure.
+     * @throws HttpClientException On invalid URL, unavailable pinning,
+     *                             cURL initialization, option, execution,
+     *                             peer verification, or size-limit failure.
      */
-    public function execute(string $url, int $timeout, string $userAgent): CurlResponse
-    {
+    public function execute(
+        string $url,
+        int $timeout,
+        string $userAgent,
+        ResolvedDestination $destination,
+    ): CurlResponse {
         $this->validateUrl($url);
+        CurlPinning::assertSupported();
+        CurlPinning::assertPublicAddresses($destination);
 
         $handle = curl_init();
 
@@ -100,7 +111,14 @@ final readonly class NativeCurlAdapter implements CurlAdapterInterface
         $headerCollector = new BoundedHeaderCollector($this->maxHeaderBytes);
 
         try {
-            $options = $this->options($url, $timeout, $userAgent, $collector, $headerCollector);
+            $options = $this->options(
+                $url,
+                $timeout,
+                $userAgent,
+                $destination,
+                $collector,
+                $headerCollector,
+            );
 
             if (curl_setopt_array($handle, $options) === false) {
                 throw new HttpClientException('Failed to configure cURL options.');
@@ -123,6 +141,8 @@ final readonly class NativeCurlAdapter implements CurlAdapterInterface
 
                 throw new HttpClientException('cURL error: ' . $error);
             }
+
+            $this->verifyPeer($handle, $destination);
 
             return $this->createResponse($url, $collector, $headerCollector, $handle);
         } finally {
@@ -155,11 +175,15 @@ final readonly class NativeCurlAdapter implements CurlAdapterInterface
      * enabled, and all supported content encodings are accepted. The body
      * is streamed through the bounded collector and the headers through a
      * separate bounded collector, so no unbounded response is ever
-     * buffered.
+     * buffered. Environment proxies are disabled, and hostname destinations
+     * are pinned to the policy-approved addresses via CURLOPT_RESOLVE. The
+     * original hostname remains in the URL for Host, SNI and TLS checks.
      *
      * @param string                  $url             The URL to request.
      * @param int                     $timeout         The request timeout.
      * @param string                  $userAgent       The user agent.
+     * @param ResolvedDestination     $destination     The validated address
+     *                                                 set.
      * @param BoundedBodyCollector    $collector       The bounded body
      *                                                 writer.
      * @param BoundedHeaderCollector  $headerCollector The bounded header
@@ -171,10 +195,11 @@ final readonly class NativeCurlAdapter implements CurlAdapterInterface
         string $url,
         int $timeout,
         string $userAgent,
+        ResolvedDestination $destination,
         BoundedBodyCollector $collector,
         BoundedHeaderCollector $headerCollector,
     ): array {
-        return [
+        $options = [
             CURLOPT_URL             => $url,
             CURLOPT_RETURNTRANSFER  => false,
             CURLOPT_HEADER          => false,
@@ -182,6 +207,8 @@ final readonly class NativeCurlAdapter implements CurlAdapterInterface
                 $headerCollector->write($line),
             CURLOPT_WRITEFUNCTION   => static fn (CurlHandle $handle, string $chunk): int => $collector->write($chunk),
             CURLOPT_FOLLOWLOCATION  => false,
+            CURLOPT_FRESH_CONNECT   => true,
+            CURLOPT_FORBID_REUSE    => true,
             CURLOPT_MAXREDIRS       => 10,
             CURLOPT_TIMEOUT         => $timeout,
             CURLOPT_CONNECTTIMEOUT  => 5,
@@ -193,7 +220,33 @@ final readonly class NativeCurlAdapter implements CurlAdapterInterface
             CURLOPT_PROTOCOLS       => CURLPROTO_HTTP | CURLPROTO_HTTPS,
             CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
             CURLOPT_ENCODING        => '',
+            CURLOPT_PROXY           => '',
+            CURLOPT_NOPROXY         => '*',
         ];
+
+        if (!$destination->isIpLiteral()) {
+            $options[CURLOPT_RESOLVE] = [CurlPinning::resolveEntry($destination)];
+        }
+
+        return $options;
+    }
+
+    /**
+     * Verify that cURL connected to a policy-approved peer and port.
+     *
+     * @param CurlHandle          $handle      The completed cURL handle.
+     * @param ResolvedDestination $destination The validated destination.
+     *
+     * @throws HttpClientException When the peer cannot be verified.
+     */
+    private function verifyPeer(CurlHandle $handle, ResolvedDestination $destination): void
+    {
+        $ip = curl_getinfo($handle, CURLINFO_PRIMARY_IP);
+        $port = curl_getinfo($handle, CURLINFO_PRIMARY_PORT);
+
+        if (!CurlPinning::matchesPeer($destination, $ip, $port)) {
+            throw new HttpClientException('Connected peer verification failed.');
+        }
     }
 
     /**

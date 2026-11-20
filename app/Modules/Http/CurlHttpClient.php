@@ -9,6 +9,7 @@ use App\Modules\Http\Curl\CurlAdapterInterface;
 use App\Modules\Http\Curl\CurlResponse;
 use App\Modules\Http\Exceptions\HttpClientException;
 use App\Modules\Http\Exceptions\SsrfBlockedException;
+use App\Modules\Http\ResolvedDestination;
 
 /**
  * Default HttpClientInterface implementation.
@@ -20,8 +21,8 @@ use App\Modules\Http\Exceptions\SsrfBlockedException;
  *
  * Responsibilities:
  *
- * - Validate the supplied URL before any network activity.
- * - Delegate the raw cURL exchange to a CurlAdapterInterface.
+ * - Resolve and validate the destination before any network activity.
+ * - Delegate the pinned raw cURL exchange to a CurlAdapterInterface.
  * - Convert the raw CurlResponse into an immutable HttpResponse.
  * - Parse the final HTTP header block into a name-to-values map.
  * - Propagate HttpClientException raised by the adapter.
@@ -90,6 +91,7 @@ final readonly class CurlHttpClient implements HttpClientInterface
     public function get(string $url): HttpResponse
     {
         $this->validateUrl($url);
+        $destination = $this->resolveDestination($url);
 
         $originalUrl = $url;
         $currentUrl = $url;
@@ -101,6 +103,7 @@ final readonly class CurlHttpClient implements HttpClientInterface
                 $currentUrl,
                 $this->remainingTimeout($deadline),
                 $this->userAgent,
+                $destination,
             );
 
             $location = $this->redirectLocation($response->rawHeaders());
@@ -112,6 +115,7 @@ final readonly class CurlHttpClient implements HttpClientInterface
 
                 $currentUrl = $this->resolveRedirectUrl($currentUrl, $location);
                 $this->validateUrl($currentUrl);
+                $destination = $this->resolveDestination($currentUrl);
                 $redirects++;
 
                 continue;
@@ -122,20 +126,31 @@ final readonly class CurlHttpClient implements HttpClientInterface
     }
 
     /**
-     * Validate that a URL is an absolute, well-formed URL whose
-     * destination is permitted by the SSRF destination policy.
+     * Validate that a URL is absolute and well formed.
      *
      * @param string $url The URL to validate.
      *
-     * @throws HttpClientException If the URL is malformed or unsafe.
+     * @throws HttpClientException If the URL is malformed.
      */
     private function validateUrl(string $url): void
     {
         if (filter_var($url, FILTER_VALIDATE_URL) === false) {
             throw new HttpClientException('Invalid URL.');
         }
+    }
 
-        if (!$this->urlPolicy->isAllowed($url)) {
+    /**
+     * Resolve a URL into the validated destination the transport must pin.
+     *
+     * @param string $url The URL to resolve.
+     *
+     * @throws SsrfBlockedException If the destination is rejected.
+     */
+    private function resolveDestination(string $url): ResolvedDestination
+    {
+        try {
+            return $this->urlPolicy->resolveDestination($url);
+        } catch (SsrfBlockedException) {
             $this->eventLogger?->ssrfBlocked($url);
 
             throw new SsrfBlockedException('Invalid URL.');

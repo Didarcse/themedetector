@@ -6,7 +6,6 @@ namespace Tests\Integration\Http;
 
 use App\Modules\Http\Curl\CurlAdapterInterface;
 use App\Modules\Http\Curl\CurlResponse;
-use App\Modules\Http\Curl\NativeCurlAdapter;
 use App\Modules\Http\CurlHttpClient;
 use App\Modules\Http\Exceptions\HttpClientException;
 use App\Modules\Http\HttpClient;
@@ -14,16 +13,18 @@ use App\Modules\Http\HttpException;
 use App\Modules\Http\UrlHostPolicy;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Tests\Support\LoopbackCurlAdapter;
+use Tests\Support\LoopbackTestDestination;
 
 /**
  * Response-header size limit integration tests against a real fixture
  * server.
  *
  * A real PHP built-in web server serves responses with header regions of
- * exact, known sizes on 127.0.0.1. The native cURL adapter is exercised
- * directly with small injected header limits, so the streaming header
- * callback can be proven to accept header regions up to the limit and fail
- * closed above it without allocating huge amounts of memory. Redirect hop
+ * exact, known sizes on 127.0.0.1. The test-only loopback cURL adapter is
+ * exercised directly with small injected header limits, so the streaming
+ * header callback can be proven to accept header regions up to the limit and
+ * fail closed above it without allocating huge amounts of memory. Redirect hop
  * isolation is covered at the CurlHttpClient layer with a mocked adapter,
  * because the SSRF destination policy blocks loopback before any transport
  * I/O and no external network is permitted.
@@ -167,9 +168,9 @@ final class ResponseHeaderSizeLimitTest extends TestCase
     public function test_headers_below_the_limit_are_collected_fully(): void
     {
         $overhead = $this->headerOverhead();
-        $adapter = new NativeCurlAdapter(maxHeaderBytes: $overhead + 4096 + 256);
+        $adapter = $this->adapter($overhead + 4096 + 256);
 
-        $response = $adapter->execute("http://127.0.0.1:{$this->port}/headers/4096", 5, 'Test/1.0');
+        $response = $this->execute($adapter, '/headers/4096');
 
         self::assertSame(200, $response->statusCode());
         self::assertSame($overhead + 4096, strlen($response->rawHeaders()));
@@ -179,9 +180,9 @@ final class ResponseHeaderSizeLimitTest extends TestCase
     public function test_headers_exactly_at_the_limit_are_accepted(): void
     {
         $overhead = $this->headerOverhead();
-        $adapter = new NativeCurlAdapter(maxHeaderBytes: $overhead + 4096);
+        $adapter = $this->adapter($overhead + 4096);
 
-        $response = $adapter->execute("http://127.0.0.1:{$this->port}/headers/4096", 5, 'Test/1.0');
+        $response = $this->execute($adapter, '/headers/4096');
 
         self::assertSame(200, $response->statusCode());
         self::assertSame($overhead + 4096, strlen($response->rawHeaders()));
@@ -190,27 +191,27 @@ final class ResponseHeaderSizeLimitTest extends TestCase
     public function test_headers_above_the_limit_fail_closed(): void
     {
         $overhead = $this->headerOverhead();
-        $adapter = new NativeCurlAdapter(maxHeaderBytes: $overhead + 4096 - 1);
+        $adapter = $this->adapter($overhead + 4096 - 1);
 
         $this->expectException(HttpClientException::class);
         $this->expectExceptionMessage('Response headers exceed the maximum allowed size.');
 
-        $adapter->execute("http://127.0.0.1:{$this->port}/headers/4096", 5, 'Test/1.0');
+        $this->execute($adapter, '/headers/4096');
     }
 
     public function test_adapter_handles_a_normal_request_after_a_prior_overflow(): void
     {
         $overhead = $this->headerOverhead();
-        $adapter = new NativeCurlAdapter(maxHeaderBytes: $overhead + 256);
+        $adapter = $this->adapter($overhead + 256);
 
         try {
-            $adapter->execute("http://127.0.0.1:{$this->port}/headers/2048", 5, 'Test/1.0');
+            $this->execute($adapter, '/headers/2048');
             self::fail('An oversized header region must fail closed.');
         } catch (HttpClientException $exception) {
             self::assertSame('Response headers exceed the maximum allowed size.', $exception->getMessage());
         }
 
-        $response = $adapter->execute("http://127.0.0.1:{$this->port}/size/512", 5, 'Test/1.0');
+        $response = $this->execute($adapter, '/size/512');
 
         self::assertSame(200, $response->statusCode());
         self::assertSame(str_repeat('x', 512), $response->body());
@@ -218,9 +219,9 @@ final class ResponseHeaderSizeLimitTest extends TestCase
 
     public function test_normal_body_streaming_works_with_the_default_header_limit(): void
     {
-        $adapter = new NativeCurlAdapter();
+        $adapter = new LoopbackCurlAdapter();
 
-        $response = $adapter->execute("http://127.0.0.1:{$this->port}/size/512", 5, 'Test/1.0');
+        $response = $this->execute($adapter, '/size/512');
 
         self::assertSame(200, $response->statusCode());
         self::assertSame(str_repeat('x', 512), $response->body());
@@ -270,11 +271,23 @@ final class ResponseHeaderSizeLimitTest extends TestCase
      */
     private function headerOverhead(): int
     {
-        $adapter = new NativeCurlAdapter(maxHeaderBytes: self::PROBE_LIMIT);
+        $adapter = $this->adapter(self::PROBE_LIMIT);
 
-        $response = $adapter->execute("http://127.0.0.1:{$this->port}/headers/1", 5, 'Test/1.0');
+        $response = $this->execute($adapter, '/headers/1');
 
         return strlen($response->rawHeaders()) - 1;
+    }
+
+    private function adapter(int $maxHeaderBytes): LoopbackCurlAdapter
+    {
+        return new LoopbackCurlAdapter(maxHeaderBytes: $maxHeaderBytes);
+    }
+
+    private function execute(LoopbackCurlAdapter $adapter, string $path): CurlResponse
+    {
+        $url = "http://127.0.0.1:{$this->port}{$path}";
+
+        return $adapter->execute($url, 5, 'Test/1.0', LoopbackTestDestination::forUrl($url));
     }
 
     /**

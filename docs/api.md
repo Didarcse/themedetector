@@ -358,14 +358,75 @@ asserts, for every unsafe URL form, that:
 2. the fixture server's hit log stays **empty** — no request ever reaches the
    internal host.
 
-### Known limitation — DNS rebinding (TOCTOU)
+### DNS rebinding (TD-SSRF-01)
 
-`UrlHostPolicy` resolves the host once during validation and once at connect
-time. A DNS-rebinding attack that changes the answer between those two
-resolutions is **not** fully eliminated in this release. The policy is
-fail-closed and the boundary is safe for a single-instance deployment; a
-hardened resolver that pins validated IPs for the request lifetime is a
-documented future improvement.
+`UrlHostPolicy::resolveDestination()` resolves a hostname once per call, validates
+every answer, and hands the resulting address set to both cURL transports. No DNS
+answer is cached or reused across requests or redirect hops, so a redirect back
+to the same hostname is resolved and pinned again. Each hop pins that set with
+`CURLOPT_RESOLVE`, keeps the original hostname for Host, SNI and TLS
+verification, disables environment proxies, uses fresh non-reusable
+connections, and verifies the connected peer IP and port. Both cURL transports
+independently re-validate every address with the production
+`PublicAddressValidator` before creating a handle, so a destination constructed
+by a loopback-capable test validator is rejected by default. Redirects are
+manual and each target is independently resolved, validated, and pinned. There
+is no production switch that permits loopback or private destinations.
+
+Destination construction is centralised in the final
+`ProductionDestinationFactory`, which has no validator parameter and no
+configuration hook. It always calls `ResolvedDestination::fromProductionPolicy()`,
+which hardcodes `PublicAddressValidator::instance()`. `NativeCurlAdapter`,
+`CurlFactory`, `HttpClient`, `CurlHttpClient`, `UrlHostPolicy`, and
+`CurlPinning::assertPublicAddresses()` likewise expose no validator-injection
+parameter. An injected DNS resolver supplies candidate addresses only; the
+fixed public-address validator still rejects loopback, private, link-local,
+and reserved answers. No environment variable or dependency-injection option
+can weaken that policy.
+
+The `ipLiteral` flag is checked against the host rather than trusted: a
+hostname cannot be declared an IP literal to omit `CURLOPT_RESOLVE`, an IP
+host cannot be declared a hostname, and a literal host must appear in the
+validated address set. The stored flag is derived from the host itself.
+
+PHP visibility is not an absolute in-process security boundary. A caller with
+reflection can still bypass a private constructor, and the test-only
+`Tests\Support\LoopbackDestinationFactory` does exactly that to build local
+fixture destinations. That factory lives under `autoload-dev` and is never used
+by production code, but the guarantee here is architectural — no production
+API accepts a custom validator — not a process-level sandbox against
+deliberately malicious in-process code.
+
+IPv6 transition-address bypasses (NAT64, IPv4-translated, 6to4, Teredo,
+ISATAP) are tracked separately as TD-SSRF-02 and are addressed by the address
+validator; DNS pinning alone does not solve them.
+
+`PublicAddressValidator` classifies IPv6 addresses against the current IANA
+[IPv6 Special-Purpose Address Registry](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml)
+(last updated 2025-10-09). Generic candidates are accepted only inside the
+IANA global-unicast range `2000::/3`; space such as `4000::/3`, the
+`100::/64` discard-only block, the dummy prefix at `100:0:0:1::/64`, and
+local-use NAT64 `64:ff9b:1::/48` is rejected. Prefixes whose IANA
+"Globally Reachable" field is false are also rejected, including
+`2001:db8::/32`, `3fff::/20`, and `5f00::/16` (SRv6 SIDs).
+
+The parent `2001::/23` IETF Protocol Assignments entry is marked not globally
+reachable "unless allowed by a more specific allocation." The validator
+therefore allows only its specifically globally reachable entries (the
+`2001:1::1/128`–`2001:1::3/128` anycasts, `2001:3::/32`, `2001:4:112::/48`,
+`2001:20::/28`, and `2001:30::/28`) and rejects the rest of that parent
+allocation; it does not blanket-block the whole `/23`.
+
+Narrow embedded-IPv4 transition exceptions remain intentionally supported:
+well-known NAT64 `64:ff9b::/96`, IPv4-mapped and IPv4-translated forms, 6to4,
+Teredo, and ISATAP are accepted only when their embedded IPv4 address is
+public. Deprecated IPv4-compatible IPv6 (`::/96`) is not an exception and is
+rejected because it is outside `2000::/3`. The policy and pinning layers do
+not fold `::/96` to dotted quad either; only IPv4-mapped IPv6 is folded, and
+every canonical address is still checked by the validator. Local-use NAT64 is
+not one of those exceptions either. This is a deliberate compatibility change
+from the earlier permissive fallback, which accepted any unrecognised IPv6
+address outside the special-case list.
 
 ---
 
@@ -426,7 +487,6 @@ Not implemented in this release:
 - Additional endpoints, `GET` detection, response formats other than JSON.
 - CORS headers, API-key management UI, key rotation endpoint.
 - Multi-instance rate limiting or shared cache.
-- DNS-rebinding-immune host pinning (see §8).
 
 ---
 

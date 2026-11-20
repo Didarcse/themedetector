@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Modules\Http;
 
+use App\Modules\Http\Exceptions\HttpClientException;
+use App\Modules\Http\Exceptions\SsrfBlockedException;
 use Closure;
 
 /**
@@ -14,10 +16,12 @@ use Closure;
  * default: loopback, private, link-local, multicast, reserved, and
  * documentation address ranges are rejected, along with encoded
  * representations of them (decimal integer, hexadecimal, and octal IPv4
- * forms, IPv4-mapped and IPv4-compatible IPv6, and scope-zone IPv6).
- * Hostnames are resolved through an injectable resolver and rejected when
- * they resolve to a blocked address; destinations that cannot be safely
- * classified fail closed.
+ * forms, IPv4-mapped IPv6, and scope-zone IPv6). Deprecated IPv4-compatible
+ * IPv6 is rejected rather than folded to IPv4.
+ * Hostnames are resolved through an injectable resolver for deterministic
+ * tests, but every resolver answer is still passed through the fixed
+ * production validator. A resolver cannot enable loopback or private
+ * destinations; destinations that cannot be safely classified fail closed.
  *
  * The policy is deterministic, dependency-free, and reusable. It performs
  * no network activity of its own: hostname resolution is delegated to the
@@ -43,28 +47,25 @@ use Closure;
  *   It performs no requests, no redirect handling, and no response
  *   processing.
  * - Dependency Inversion: hostname resolution is injected, never called
- *   statically, so the policy is fully testable and deterministic.
+ *   statically, so the policy is fully testable and deterministic. The
+ *   injected resolver supplies candidate addresses only; it cannot change
+ *   the fixed public-address policy.
  * - Fail closed: any host that cannot be parsed, resolved, or classified
  *   is rejected rather than accepted.
- * - Stateless apart from a per-instance DNS result cache.
+ * - Stateless: no resolution result is retained between calls.
  *
- * Security limitation (DNS rebinding / TOCTOU):
+ * DNS rebinding (TD-SSRF-01):
  *
- * - Hostname validation resolves DNS through the injected resolver and
- *   rejects hosts that resolve to a blocked address, but the transport
- *   resolves the hostname again at connection time. A DNS-rebinding race
- *   (validate-then-connect TOCTOU) is therefore not fully prevented by
- *   this minimal policy.
- * - Full protection requires pinning the resolved addresses at the
- *   transport layer (for example CURLOPT_RESOLVE-style binding), which
- *   needs a broader transport redesign and is intentionally outside
- *   Sprint 49.
+ * - Each resolveDestination() call resolves a hostname exactly once through
+ *   the injected resolver, validates every returned address, and returns a
+ *   new immutable ResolvedDestination that the transport pins for that hop.
+ *   The transport must not resolve the hostname again. No DNS answer is
+ *   reused across requests or redirect hops.
+ * - This pinning does not by itself solve IPv6 transition-address bypasses;
+ *   those are handled independently by the address validator (TD-SSRF-02).
  */
 final class UrlHostPolicy
 {
-    /** @var array<string, list<string>> */
-    private array $resolvedCache = [];
-
     private Closure $resolver;
 
     /**
@@ -98,31 +99,80 @@ final class UrlHostPolicy
      */
     public function isAllowed(string $url): bool
     {
+        try {
+            $this->resolveDestination($url);
+        } catch (HttpClientException) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Resolve and validate a URL into an immutable, pinnable destination.
+     *
+     * Every call resolves a hostname once; every resolved address is
+     * canonicalized and validated before it is returned. No DNS answer is
+     * cached or reused by a later call or redirect hop. IP literals are
+     * returned without a DNS lookup. Any scheme, host, port, or address that
+     * cannot be classified safely fails closed.
+     *
+     * @param string $url The absolute URL to resolve.
+     *
+     * @return ResolvedDestination The validated destination.
+     *
+     * @throws HttpClientException When the destination is unsafe or invalid.
+     */
+    public function resolveDestination(string $url): ResolvedDestination
+    {
         $scheme = parse_url($url, PHP_URL_SCHEME);
 
         if (!is_string($scheme) || !in_array(strtolower($scheme), ['http', 'https'], true)) {
-            return false;
+            throw new SsrfBlockedException('Invalid URL.');
         }
 
         $host = parse_url($url, PHP_URL_HOST);
 
         if (!is_string($host) || $host === '') {
-            return false;
+            throw new SsrfBlockedException('Invalid URL.');
         }
 
         $host = $this->normalizeHost($host);
 
-        if ($host === null) {
-            return false;
+        if ($host === null || $host === '') {
+            throw new SsrfBlockedException('Invalid URL.');
         }
+
+        $port = parse_url($url, PHP_URL_PORT);
+
+        if ($port !== null && !is_int($port)) {
+            throw new SsrfBlockedException('Invalid URL.');
+        }
+
+        $port ??= strtolower($scheme) === 'https' ? 443 : 80;
 
         $canonicalIp = $this->canonicalIp($host);
 
-        if ($canonicalIp !== null) {
-            return $this->isPublicIp($canonicalIp);
+        if ($canonicalIp !== null && $canonicalIp !== '') {
+            if (!$this->isPublicIp($canonicalIp)) {
+                throw new SsrfBlockedException('Invalid URL.');
+            }
+
+            // Encoded IPv4 forms are recognized by the policy but are not
+            // inet_pton literals. Pass the canonical address as the host so
+            // the production factory can derive the IP-literal flag from it.
+            $literalHost = @inet_pton($host) === false ? $canonicalIp : $host;
+
+            return ProductionDestinationFactory::create($literalHost, $port, [$canonicalIp], true);
         }
 
-        return $this->isSafeHostname($host);
+        $addresses = $this->publicAddressesForHostname($host);
+
+        if ($addresses === null || $addresses === []) {
+            throw new SsrfBlockedException('Invalid URL.');
+        }
+
+        return ProductionDestinationFactory::create($host, $port, $addresses, false);
     }
 
     /**
@@ -168,8 +218,9 @@ final class UrlHostPolicy
      *
      * Accepts standard dotted IPv4, encoded IPv4 forms (single decimal
      * integer, hexadecimal, octal, and short dotted forms), IPv6 literals,
-     * and IPv4-mapped or IPv4-compatible IPv6. Returns null when the host
-     * is not an IP address in any supported representation.
+     * and IPv4-mapped IPv6. IPv4-compatible IPv6 is deliberately not folded;
+     * its canonical IPv6 form is returned so the fixed validator rejects it.
+     * Returns null when the host is not an IP address in any supported form.
      *
      * @param string $host The normalized host.
      *
@@ -186,9 +237,8 @@ final class UrlHostPolicy
 
             $mapped = substr($bytes, 0, 10) === "\0\0\0\0\0\0\0\0\0\0"
                 && substr($bytes, 10, 2) === "\xff\xff";
-            $compatible = substr($bytes, 0, 12) === "\0\0\0\0\0\0\0\0\0\0\0\0";
 
-            if ($mapped || $compatible) {
+            if ($mapped) {
                 $v4 = inet_ntop(substr($bytes, 12, 4));
 
                 return $v4 === false ? null : $v4;
@@ -294,200 +344,72 @@ final class UrlHostPolicy
 
     /**
      * Return whether a canonical IP address is publicly routable.
-     *
-     * @param string $ip The canonical IP address.
-     *
-     * @return bool True when the address is public.
      */
     private function isPublicIp(string $ip): bool
     {
-        if (str_contains($ip, ':')) {
-            return $this->isPublicIpv6($ip);
-        }
-
-        return $this->isPublicIpv4($ip);
+        return PublicAddressValidator::instance()->isPublic($ip);
     }
 
     /**
-     * Return whether a canonical IPv4 address is publicly routable.
-     *
-     * @param string $ip The canonical dotted-quad address.
-     *
-     * @return bool True when the address is public.
-     */
-    private function isPublicIpv4(string $ip): bool
-    {
-        $num = ip2long($ip);
-
-        if ($num === false) {
-            return false;
-        }
-
-        $num = $num & 0xffffffff;
-
-        if (($num >> 24) === 0) {
-            return false;
-        }
-
-        if (($num & 0xff000000) === 0x7f000000) {
-            return false;
-        }
-
-        if (($num & 0xff000000) === 0x0a000000) {
-            return false;
-        }
-
-        if (($num & 0xffc00000) === 0x64400000) {
-            return false;
-        }
-
-        if (($num & 0xffff0000) === 0xa9fe0000) {
-            return false;
-        }
-
-        if (($num & 0xfff00000) === 0xac100000) {
-            return false;
-        }
-
-        if (($num & 0xffff0000) === 0xc0a80000) {
-            return false;
-        }
-
-        if (($num & 0xffffff00) === 0xc0000000) {
-            return false;
-        }
-
-        if (($num & 0xffffff00) === 0xc0000200) {
-            return false;
-        }
-
-        if (($num & 0xfffe0000) === 0xc6120000) {
-            return false;
-        }
-
-        if (($num & 0xffffff00) === 0xc6336400) {
-            return false;
-        }
-
-        if (($num & 0xffffff00) === 0xcb007100) {
-            return false;
-        }
-
-        if (($num & 0xf0000000) === 0xe0000000) {
-            return false;
-        }
-
-        if (($num & 0xf0000000) === 0xf0000000) {
-            return false;
-        }
-
-        if ($num === 0xffffffff) {
-            return false;
-        }
-
-        return true;
-    }
-
-    /**
-     * Return whether a canonical IPv6 address is publicly routable.
-     *
-     * @param string $ip The canonical IPv6 address.
-     *
-     * @return bool True when the address is public.
-     */
-    private function isPublicIpv6(string $ip): bool
-    {
-        $bytes = @inet_pton($ip);
-
-        if ($bytes === false || strlen($bytes) !== 16) {
-            return false;
-        }
-
-        if ($bytes === "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0") {
-            return false;
-        }
-
-        if ($bytes === "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01") {
-            return false;
-        }
-
-        $first = ord($bytes[0]);
-        $second = ord($bytes[1]);
-
-        if (($first & 0xfe) === 0xfc) {
-            return false;
-        }
-
-        if ($first === 0xfe && (($second & 0xc0) === 0x80 || ($second & 0xc0) === 0xc0)) {
-            return false;
-        }
-
-        if ($first === 0xff) {
-            return false;
-        }
-
-        if (
-            $bytes[0] === "\x20"
-            && $bytes[1] === "\x01"
-            && $bytes[2] === "\x0d"
-            && $bytes[3] === "\xb8"
-        ) {
-            return false;
-        }
-
-        return true;
-    }
-
-    /**
-     * Return whether a hostname is safe to fetch.
+     * Return the canonical public addresses for a hostname.
      *
      * The hostname must be a structurally valid DNS name that is not
-     * localhost and that resolves exclusively to public addresses. Names
-     * that cannot be resolved fail closed and are rejected.
+     * localhost and that resolves exclusively to public addresses. Every
+     * answer is canonicalized before validation; an empty result or any
+     * unclassifiable address fails closed.
      *
      * @param string $host The normalized hostname.
      *
-     * @return bool True when the hostname resolves to public addresses only.
+     * @return list<non-empty-string>|null The validated addresses, or null
+     *                                     when unsafe.
      */
-    private function isSafeHostname(string $host): bool
+    private function publicAddressesForHostname(string $host): ?array
     {
-        $host = rtrim($host, '.');
+        $lookupHost = rtrim($host, '.');
 
-        if ($host === '') {
-            return false;
+        if ($lookupHost === '') {
+            return null;
         }
 
-        if ($host === 'localhost' || str_ends_with($host, '.localhost')) {
-            return false;
+        if ($lookupHost === 'localhost' || str_ends_with($lookupHost, '.localhost')) {
+            return null;
         }
 
-        if (preg_match('/^[0-9.]+$/', $host) === 1) {
-            return false;
+        if (preg_match('/^[0-9.]+$/', $lookupHost) === 1) {
+            return null;
         }
 
         $pattern = '/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$/';
 
-        if (preg_match($pattern, $host) !== 1) {
-            return false;
+        if (preg_match($pattern, $lookupHost) !== 1) {
+            return null;
         }
 
-        $ips = $this->resolve($host);
+        $ips = $this->resolve($lookupHost);
 
         if ($ips === []) {
-            return false;
+            return null;
         }
+
+        $addresses = [];
 
         foreach ($ips as $ip) {
-            if (!$this->isPublicIp($ip)) {
-                return false;
+            $canonical = $this->canonicalIp($ip);
+
+            if ($canonical === null || $canonical === '' || !$this->isPublicIp($canonical)) {
+                return null;
             }
+
+            $addresses[$canonical] = true;
         }
 
-        return true;
+        return array_keys($addresses);
     }
 
     /**
      * Resolve a hostname to its IP addresses.
+     *
+     * The injected resolver is called every time; no answer is cached.
      *
      * @param string $host The hostname to resolve.
      *
@@ -495,20 +417,14 @@ final class UrlHostPolicy
      */
     private function resolve(string $host): array
     {
-        if (isset($this->resolvedCache[$host])) {
-            return $this->resolvedCache[$host];
-        }
-
         $ips = ($this->resolver)($host);
 
         $ips = is_array($ips) ? $ips : [];
 
-        $ips = array_values(array_filter(
+        return array_values(array_filter(
             $ips,
             static fn (mixed $ip): bool => is_string($ip) && $ip !== '',
         ));
-
-        return $this->resolvedCache[$host] = $ips;
     }
 
     /**

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Modules\Http;
 
+use App\Modules\Http\Curl\CurlPinning;
+
 /**
  * Factory for creating pre-configured cURL handles.
  *
@@ -17,19 +19,33 @@ final class CurlFactory
     }
 
     /**
-     * Create and return a fully configured cURL handle.
+     * Create and return a fully configured, DNS-pinned cURL handle.
+     *
+     * The destination is independently re-validated with the fixed production
+     * validator before any handle is created. There is no validator parameter
+     * and no configuration hook.
+     *
+     * Existing transport settings are unchanged. The validated address set
+     * is added through CURLOPT_RESOLVE for hostname destinations, and
+     * environment proxies are disabled so the peer check cannot see a
+     * proxy instead of the pinned host.
      */
-    public static function create(): \CurlHandle
+    public static function create(ResolvedDestination $destination): \CurlHandle
     {
+        CurlPinning::assertSupported();
+        CurlPinning::assertPublicAddresses($destination);
+
         $handle = curl_init();
 
         if ($handle === false) {
             throw new HttpException('Failed to initialize cURL.');
         }
 
-        curl_setopt_array($handle, [
+        $options = [
             CURLOPT_RETURNTRANSFER  => true,
             CURLOPT_FOLLOWLOCATION  => false,
+            CURLOPT_FRESH_CONNECT   => true,
+            CURLOPT_FORBID_REUSE    => true,
             CURLOPT_MAXREDIRS       => 10,
             CURLOPT_CONNECTTIMEOUT  => 10,
             CURLOPT_TIMEOUT         => 30,
@@ -43,7 +59,19 @@ final class CurlFactory
             CURLOPT_HEADER          => true,
             CURLOPT_FAILONERROR     => false,
             CURLOPT_IPRESOLVE       => CURL_IPRESOLVE_WHATEVER,
-        ]);
+            CURLOPT_PROXY           => '',
+            CURLOPT_NOPROXY         => '*',
+        ];
+
+        if (!$destination->isIpLiteral()) {
+            $options[CURLOPT_RESOLVE] = [CurlPinning::resolveEntry($destination)];
+        }
+
+        if (curl_setopt_array($handle, $options) === false) {
+            curl_close($handle);
+
+            throw new HttpException('Failed to configure cURL options.');
+        }
 
         return $handle;
     }

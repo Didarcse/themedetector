@@ -4,18 +4,20 @@ declare(strict_types=1);
 
 namespace Tests\Integration\Http;
 
-use App\Modules\Http\Curl\NativeCurlAdapter;
+use App\Modules\Http\Curl\CurlResponse;
 use App\Modules\Http\Exceptions\HttpClientException;
 use PHPUnit\Framework\TestCase;
+use Tests\Support\LoopbackCurlAdapter;
+use Tests\Support\LoopbackTestDestination;
 
 /**
  * Response-body size limit integration tests against a real fixture server.
  *
  * A real PHP built-in web server serves bodies of exact, known sizes on
- * 127.0.0.1. The native cURL adapter is exercised directly with small
- * injected limits, so the streaming write callback can be proven to accept
- * bodies up to the limit and fail closed above it without allocating huge
- * amounts of memory.
+ * 127.0.0.1. The test-only loopback cURL adapter is exercised directly with
+ * small injected limits, so the streaming write callback can be proven to
+ * accept bodies up to the limit and fail closed above it without allocating
+ * huge amounts of memory.
  */
 final class ResponseBodySizeLimitTest extends TestCase
 {
@@ -153,9 +155,9 @@ final class ResponseBodySizeLimitTest extends TestCase
 
     public function test_response_below_the_limit_is_collected_fully(): void
     {
-        $adapter = new NativeCurlAdapter(maxResponseBytes: 1024);
+        $adapter = new LoopbackCurlAdapter(maxResponseBytes: 1024);
 
-        $response = $adapter->execute("http://127.0.0.1:{$this->port}/size/512", 5, 'Test/1.0');
+        $response = $this->execute($adapter, '/size/512');
 
         self::assertSame(200, $response->statusCode());
         self::assertSame(str_repeat('x', 512), $response->body());
@@ -164,9 +166,9 @@ final class ResponseBodySizeLimitTest extends TestCase
 
     public function test_response_exactly_at_the_limit_is_accepted(): void
     {
-        $adapter = new NativeCurlAdapter(maxResponseBytes: 1024);
+        $adapter = new LoopbackCurlAdapter(maxResponseBytes: 1024);
 
-        $response = $adapter->execute("http://127.0.0.1:{$this->port}/size/1024", 5, 'Test/1.0');
+        $response = $this->execute($adapter, '/size/1024');
 
         self::assertSame(200, $response->statusCode());
         self::assertSame(1024, strlen($response->body()));
@@ -174,19 +176,19 @@ final class ResponseBodySizeLimitTest extends TestCase
 
     public function test_response_above_the_limit_fails_closed(): void
     {
-        $adapter = new NativeCurlAdapter(maxResponseBytes: 1024);
+        $adapter = new LoopbackCurlAdapter(maxResponseBytes: 1024);
 
         $this->expectException(HttpClientException::class);
         $this->expectExceptionMessage('Response body exceeds the maximum allowed size.');
 
-        $adapter->execute("http://127.0.0.1:{$this->port}/size/2048", 5, 'Test/1.0');
+        $this->execute($adapter, '/size/2048');
     }
 
     public function test_normal_response_is_accepted_with_the_default_limit(): void
     {
-        $adapter = new NativeCurlAdapter();
+        $adapter = new LoopbackCurlAdapter();
 
-        $response = $adapter->execute("http://127.0.0.1:{$this->port}/size/512", 5, 'Test/1.0');
+        $response = $this->execute($adapter, '/size/512');
 
         self::assertSame(200, $response->statusCode());
         self::assertSame(str_repeat('x', 512), $response->body());
@@ -194,16 +196,23 @@ final class ResponseBodySizeLimitTest extends TestCase
 
     public function test_limit_is_enforced_per_request(): void
     {
-        $adapter = new NativeCurlAdapter(maxResponseBytes: 1024);
+        $adapter = new LoopbackCurlAdapter(maxResponseBytes: 1024);
 
-        $response = $adapter->execute("http://127.0.0.1:{$this->port}/size/512", 5, 'Test/1.0');
+        $response = $this->execute($adapter, '/size/512');
 
         self::assertSame(512, strlen($response->body()));
 
         $this->expectException(HttpClientException::class);
         $this->expectExceptionMessage('Response body exceeds the maximum allowed size.');
 
-        $adapter->execute("http://127.0.0.1:{$this->port}/size/2048", 5, 'Test/1.0');
+        $this->execute($adapter, '/size/2048');
+    }
+
+    private function execute(LoopbackCurlAdapter $adapter, string $path): CurlResponse
+    {
+        $url = "http://127.0.0.1:{$this->port}{$path}";
+
+        return $adapter->execute($url, 5, 'Test/1.0', LoopbackTestDestination::forUrl($url));
     }
 
     private function freePort(): int

@@ -94,7 +94,7 @@ final class UrlHostPolicyTest extends TestCase
         self::assertTrue($this->policy()->isAllowed('https://Example.com/'));
     }
 
-    public function test_resolver_result_is_cached_per_host(): void
+    public function test_resolver_is_called_for_every_resolution(): void
     {
         $calls = 0;
 
@@ -108,7 +108,7 @@ final class UrlHostPolicyTest extends TestCase
         self::assertTrue($policy->isAllowed('https://example.com/b'));
         self::assertTrue($policy->isAllowed('https://example.com/c'));
 
-        self::assertSame(1, $calls);
+        self::assertSame(3, $calls);
     }
 
     public function test_rejects_scope_zones_and_control_characters(): void
@@ -132,6 +132,7 @@ final class UrlHostPolicyTest extends TestCase
         yield 'google dns v6' => ['http://[2001:4860:4860::8888]/'];
         yield 'cloudflare dns v6' => ['http://[2606:4700:4700::1111]/'];
         yield 'public mapped v6' => ['http://[::ffff:8.8.8.8]/'];
+        yield 'public translated v6' => ['http://[::ffff:0:8.8.8.8]/'];
         yield 'public hostname' => ['https://example.com/'];
         yield 'public v6 hostname' => ['https://example.org/'];
         yield 'public hostname with port' => ['https://example.com:8443/x'];
@@ -181,6 +182,7 @@ final class UrlHostPolicyTest extends TestCase
         yield 'mapped private v6' => ['http://[::ffff:10.0.0.1]/'];
         yield 'mapped private v6 192.168' => ['http://[::ffff:192.168.1.1]/'];
         yield 'compatible loopback v6' => ['http://[::7f00:1]/'];
+        yield 'compatible public v6 is not folded' => ['http://[::808:808]/'];
         yield 'private hostname' => ['http://internal.example.com/'];
         yield 'loopback hostname' => ['http://loopback.example.com/'];
         yield 'localhost hostname' => ['http://localhost/'];

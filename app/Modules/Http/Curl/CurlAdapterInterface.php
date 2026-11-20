@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Modules\Http\Curl;
 
+use App\Modules\Http\ResolvedDestination;
+
 /**
  * Abstraction over PHP native cURL functions.
  *
@@ -34,11 +36,21 @@ interface CurlAdapterInterface
     /**
      * Execute a single HTTP GET request and return the raw exchange.
      *
-     * @param string $url      The absolute URL to request.
-     * @param int    $timeout  The total request timeout in seconds.
-     * @param string $userAgent The user agent to send with the request.
+     * @param string              $url         The absolute URL to request.
+     * @param int                 $timeout     The total request timeout in
+     *                                         seconds.
+     * @param string              $userAgent   The user agent to send with
+     *                                         the request.
+     * @param ResolvedDestination $destination The policy-validated address
+     *                                         set that must be pinned for
+     *                                         this hop.
      *
      * @return CurlResponse The immutable raw cURL exchange.
      */
-    public function execute(string $url, int $timeout, string $userAgent): CurlResponse;
+    public function execute(
+        string $url,
+        int $timeout,
+        string $userAgent,
+        ResolvedDestination $destination,
+    ): CurlResponse;
 }

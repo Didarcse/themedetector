@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Modules\Http;
 
 use App\Logging\SecurityEventLogger;
+use App\Modules\Http\Curl\CurlPinning;
 use App\Modules\Http\Exceptions\SsrfBlockedException;
 use CurlHandle;
 
@@ -15,8 +16,10 @@ use CurlHandle;
  * Every request automatically creates and releases its own CurlHandle.
  * The response body and the raw header region are each streamed through a
  * bounded collector, so no unbounded response is ever buffered in memory.
- * The class is not final so test doubles may subclass it and override the
- * transport without changing any consumer.
+ * The class is not final so consumers may extend it, but the transport is
+ * deliberately not injectable: CurlFactory and native cURL are used directly
+ * so production validation and peer verification cannot be relaxed by a
+ * subclass. Tests must not override transport or security behavior.
  */
 class HttpClient
 {
@@ -55,12 +58,9 @@ class HttpClient
     }
 
     /**
-     * Validate a URL string and return the trimmed, valid value.
+     * Validate a URL string and return the trimmed, well-formed value.
      *
-     * The destination must also pass the SSRF destination policy; unsafe
-     * destinations are rejected before any outbound request is made.
-     *
-     * @throws HttpException If the URL is empty, malformed, or unsafe.
+     * @throws HttpException If the URL is empty or malformed.
      *
      * @return non-empty-string The validated URL.
      */
@@ -76,13 +76,38 @@ class HttpClient
             throw new HttpException('Invalid URL.');
         }
 
-        if (!$this->policy()->isAllowed($url)) {
+        return $url;
+    }
+
+    /**
+     * Resolve a URL into the validated destination the transport must pin.
+     *
+     * @throws SsrfBlockedException If the destination is rejected.
+     */
+    private function resolveDestination(string $url): ResolvedDestination
+    {
+        try {
+            return $this->policy()->resolveDestination($url);
+        } catch (SsrfBlockedException) {
             $this->eventLogger?->ssrfBlocked($url);
 
             throw new SsrfBlockedException('Invalid URL.');
         }
+    }
 
-        return $url;
+    /**
+     * Verify that cURL connected to a policy-approved peer and port.
+     *
+     * @throws HttpException When the peer cannot be verified.
+     */
+    private function verifyPeer(CurlHandle $handle, ResolvedDestination $destination): void
+    {
+        $ip = curl_getinfo($handle, CURLINFO_PRIMARY_IP);
+        $port = curl_getinfo($handle, CURLINFO_PRIMARY_PORT);
+
+        if (!CurlPinning::matchesPeer($destination, $ip, $port)) {
+            throw new HttpException('Connected peer verification failed.');
+        }
     }
 
     /**
@@ -135,6 +160,7 @@ class HttpClient
     public function get(string $url): HttpResponse
     {
         $url = $this->validateUrl($url);
+        $destination = $this->resolveDestination($url);
 
         $originalUrl = $url;
         $currentUrl = $url;
@@ -142,7 +168,7 @@ class HttpClient
         $deadline = microtime(true) + self::TOTAL_TIMEOUT;
 
         while (true) {
-            $handle = CurlFactory::create();
+            $handle = CurlFactory::create($destination);
 
             $collector = new BoundedBodyCollector($this->maxResponseBytes);
             $headerCollector = new BoundedHeaderCollector($this->maxHeaderBytes);
@@ -181,6 +207,8 @@ class HttpClient
                     throw new HttpException("cURL error: {$error}");
                 }
 
+                $this->verifyPeer($handle, $destination);
+
                 $statusCode = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
 
                 $rawHeaders = $headerCollector->headers();
@@ -199,6 +227,7 @@ class HttpClient
                     }
 
                     $currentUrl = $this->validateUrl(self::resolveRedirectUrl($currentUrl, $location));
+                    $destination = $this->resolveDestination($currentUrl);
                     $redirects++;
 
                     continue;

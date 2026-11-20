@@ -4,15 +4,21 @@ declare(strict_types=1);
 
 namespace Tests\Unit\Http;
 
+use App\Logging\ContextRedactor;
+use App\Logging\SecurityEventLogger;
 use App\Modules\Http\Curl\CurlAdapterInterface;
+use App\Modules\Http\Curl\CurlPinning;
 use App\Modules\Http\Curl\CurlResponse;
 use App\Modules\Http\CurlHttpClient;
 use App\Modules\Http\Exceptions\HttpClientException;
+use App\Modules\Http\Exceptions\SsrfBlockedException;
 use App\Modules\Http\HttpClientInterface;
 use App\Modules\Http\HttpResponse;
+use App\Modules\Http\ResolvedDestination;
 use App\Modules\Http\UrlHostPolicy;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Tests\Support\InMemoryLogger;
 
 /**
  * Unit tests for the CurlHttpClient orchestration layer.
@@ -103,7 +109,7 @@ final class CurlHttpClientTest extends TestCase
         $adapter = $this->createAdapter();
         $adapter->expects(self::once())
             ->method('execute')
-            ->with(self::URL, self::TIMEOUT, self::USER_AGENT)
+            ->with(self::URL, self::TIMEOUT, self::USER_AGENT, self::isInstanceOf(ResolvedDestination::class))
             ->willReturn($this->createCurlResponse());
 
         $this->makeClient($adapter)->get(self::URL);
@@ -204,6 +210,73 @@ final class CurlHttpClientTest extends TestCase
         $this->makeClient($adapter)->get('http://127.0.0.1/');
     }
 
+    public function test_ssrf_blocked_exception_is_logged_and_normalized(): void
+    {
+        $memory = new InMemoryLogger();
+        $logger = new SecurityEventLogger($memory, new ContextRedactor());
+        $original = new SsrfBlockedException('policy rejection detail');
+
+        $policy = new UrlHostPolicy(static function (string $host) use ($original): array {
+            self::assertSame('example.com', $host);
+
+            throw $original;
+        });
+
+        $adapter = $this->createAdapter();
+        $adapter->expects(self::never())->method('execute');
+
+        $client = new CurlHttpClient(
+            $adapter,
+            self::TIMEOUT,
+            self::USER_AGENT,
+            $policy,
+            $logger,
+        );
+
+        try {
+            $client->get(self::URL);
+            self::fail('Expected the SSRF policy rejection to be normalized.');
+        } catch (SsrfBlockedException $exception) {
+            self::assertNotSame($original, $exception);
+            self::assertSame('Invalid URL.', $exception->getMessage());
+        }
+
+        self::assertCount(1, $memory->recordsFor(SecurityEventLogger::HTTP_SSRF_BLOCKED));
+    }
+
+    public function test_non_ssrf_exception_propagates_without_ssrf_log(): void
+    {
+        $memory = new InMemoryLogger();
+        $logger = new SecurityEventLogger($memory, new ContextRedactor());
+        $original = new HttpClientException('resolver configuration failed');
+
+        $policy = new UrlHostPolicy(static function (string $host) use ($original): array {
+            self::assertSame('example.com', $host);
+
+            throw $original;
+        });
+
+        $adapter = $this->createAdapter();
+        $adapter->expects(self::never())->method('execute');
+
+        $client = new CurlHttpClient(
+            $adapter,
+            self::TIMEOUT,
+            self::USER_AGENT,
+            $policy,
+            $logger,
+        );
+
+        try {
+            $client->get(self::URL);
+            self::fail('Expected the non-SSRF exception to propagate.');
+        } catch (HttpClientException $exception) {
+            self::assertSame($original, $exception);
+        }
+
+        self::assertSame([], $memory->recordsFor(SecurityEventLogger::HTTP_SSRF_BLOCKED));
+    }
+
     public function test_rejects_encoded_loopback_initial_url_before_adapter_call(): void
     {
         $adapter = $this->createAdapter();
@@ -231,7 +304,7 @@ final class CurlHttpClientTest extends TestCase
         $adapter = $this->createAdapter();
         $adapter->expects(self::once())
             ->method('execute')
-            ->with(self::URL, self::anything(), self::anything())
+            ->with(self::URL, self::anything(), self::anything(), self::anything())
             ->willReturn($this->redirectResponse(self::URL, 'http://127.0.0.1/private'));
 
         $this->expectException(HttpClientException::class);
@@ -244,6 +317,7 @@ final class CurlHttpClientTest extends TestCase
     {
         $finalUrl = 'https://example.org/final';
         $called = [];
+        $destinations = [];
 
         $adapter = $this->createAdapter();
         $adapter->expects(self::exactly(2))
@@ -252,11 +326,14 @@ final class CurlHttpClientTest extends TestCase
                 string $url,
                 int $timeout,
                 string $userAgent,
+                ResolvedDestination $destination,
             ) use (
                 $finalUrl,
                 &$called,
+                &$destinations,
             ): CurlResponse {
                 $called[] = $url;
+                $destinations[] = $destination;
 
                 return $called === [self::URL]
                     ? $this->redirectResponse($url, $finalUrl)
@@ -266,9 +343,55 @@ final class CurlHttpClientTest extends TestCase
         $response = $this->makeClient($adapter)->get(self::URL);
 
         self::assertSame([self::URL, $finalUrl], $called);
+        self::assertCount(2, $destinations);
+        self::assertSame('example.com', $destinations[0]->host());
+        self::assertSame(['93.184.216.34'], $destinations[0]->addresses());
+        self::assertSame('example.org', $destinations[1]->host());
+        self::assertSame(['93.184.216.35'], $destinations[1]->addresses());
         self::assertSame(self::URL, $response->originalUrl());
         self::assertSame($finalUrl, $response->finalUrl());
         self::assertSame(200, $response->statusCode());
+    }
+
+    public function test_each_redirect_hop_gets_a_fresh_destination_and_pin(): void
+    {
+        $resolutions = 0;
+        $policy = new UrlHostPolicy(static function (string $host) use (&$resolutions): array {
+            $resolutions++;
+            self::assertSame('example.com', $host);
+
+            return $resolutions === 1 ? ['93.184.216.34'] : ['8.8.8.8'];
+        });
+
+        $destinations = [];
+        $adapter = $this->createAdapter();
+        $adapter->expects(self::exactly(2))
+            ->method('execute')
+            ->willReturnCallback(function (
+                string $url,
+                int $timeout,
+                string $userAgent,
+                ResolvedDestination $destination,
+            ) use (&$destinations): CurlResponse {
+                $destinations[] = $destination;
+
+                return count($destinations) === 1
+                    ? $this->redirectResponse($url, 'https://example.com/final')
+                    : $this->successResponse($url);
+            });
+
+        $client = new CurlHttpClient($adapter, self::TIMEOUT, self::USER_AGENT, $policy);
+        $client->get(self::URL);
+
+        self::assertSame(2, $resolutions);
+        self::assertCount(2, $destinations);
+        self::assertNotSame($destinations[0], $destinations[1]);
+        self::assertSame('example.com', $destinations[0]->host());
+        self::assertSame('example.com', $destinations[1]->host());
+        self::assertSame(['93.184.216.34'], $destinations[0]->addresses());
+        self::assertSame(['8.8.8.8'], $destinations[1]->addresses());
+        self::assertSame('example.com:443:93.184.216.34', CurlPinning::resolveEntry($destinations[0]));
+        self::assertSame('example.com:443:8.8.8.8', CurlPinning::resolveEntry($destinations[1]));
     }
 
     public function test_resolves_root_relative_redirect(): void
@@ -278,7 +401,12 @@ final class CurlHttpClientTest extends TestCase
         $adapter = $this->createAdapter();
         $adapter->expects(self::exactly(2))
             ->method('execute')
-            ->willReturnCallback(function (string $url, int $timeout, string $userAgent) use (&$called): CurlResponse {
+            ->willReturnCallback(function (
+                string $url,
+                int $timeout,
+                string $userAgent,
+                ResolvedDestination $destination,
+            ) use (&$called): CurlResponse {
                 $called[] = $url;
 
                 return $called === [self::URL]
@@ -296,7 +424,7 @@ final class CurlHttpClientTest extends TestCase
         $adapter = $this->createAdapter();
         $adapter->expects(self::once())
             ->method('execute')
-            ->with(self::URL, self::anything(), self::anything())
+            ->with(self::URL, self::anything(), self::anything(), self::anything())
             ->willReturn($this->redirectResponse(self::URL, 'ftp://example.com/file'));
 
         $this->expectException(HttpClientException::class);
@@ -310,7 +438,7 @@ final class CurlHttpClientTest extends TestCase
         $adapter = $this->createAdapter();
         $adapter->expects(self::once())
             ->method('execute')
-            ->with(self::URL, self::anything(), self::anything())
+            ->with(self::URL, self::anything(), self::anything(), self::anything())
             ->willReturn($this->redirectResponse(self::URL, 'file:///etc/passwd'));
 
         $this->expectException(HttpClientException::class);
@@ -324,7 +452,7 @@ final class CurlHttpClientTest extends TestCase
         $adapter = $this->createAdapter();
         $adapter->expects(self::once())
             ->method('execute')
-            ->with(self::URL, self::anything(), self::anything())
+            ->with(self::URL, self::anything(), self::anything(), self::anything())
             ->willReturn($this->redirectResponse(self::URL, 'gopher://example.com/'));
 
         $this->expectException(HttpClientException::class);
