@@ -191,6 +191,20 @@ final class ShopifyThemeParserTest extends TestCase
     }
 
     /**
+     * Verify that a first null or unparseable value wins over a duplicate.
+     */
+    public function test_parse_keeps_first_null_value_when_key_is_duplicated(): void
+    {
+        $raw = $this->parser()->parse(
+            '{ theme: { name: null, name: "Dawn", role: not-a-literal, role: "main" } }',
+        );
+
+        self::assertNotNull($raw);
+        self::assertNull($raw->name());
+        self::assertNull($raw->role());
+    }
+
+    /**
      * Verify that parsing is deterministic.
      */
     public function test_parse_is_deterministic(): void

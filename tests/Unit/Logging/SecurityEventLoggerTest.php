@@ -55,6 +55,7 @@ final class SecurityEventLoggerTest extends TestCase
         $logger->apiRequestRejected(415, 'unsupported_media_type');
         $logger->apiRateLimitDenied('anonymous', 10, 0, 60);
         $logger->apiWorkloadRejected(10);
+        $logger->webWorkloadRejected(10);
         $logger->webRateLimitDenied(10, 60);
         $logger->ssrfBlocked('http://127.0.0.1/');
         $logger->httpRequestFailed('https://example.com/', 'transport_failure');
@@ -69,6 +70,7 @@ final class SecurityEventLoggerTest extends TestCase
             [SecurityEventLogger::API_REQUEST_REJECTED, LogLevel::WARNING],
             [SecurityEventLogger::API_RATE_LIMIT_DENIED, LogLevel::WARNING],
             [SecurityEventLogger::API_WORKLOAD_REJECTED, LogLevel::WARNING],
+            [SecurityEventLogger::WEB_WORKLOAD_REJECTED, LogLevel::WARNING],
             [SecurityEventLogger::WEB_RATE_LIMIT_DENIED, LogLevel::WARNING],
             [SecurityEventLogger::HTTP_SSRF_BLOCKED, LogLevel::WARNING],
             [SecurityEventLogger::HTTP_REQUEST_FAILED, LogLevel::ERROR],

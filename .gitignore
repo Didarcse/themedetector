@@ -28,6 +28,9 @@ Thumbs.db
 # API runtime state (rate-limit counters, workload guard)
 /storage/api/*
 
+# Global detection workload guard (advisory lock files)
+/storage/workload/
+
 # Web runtime state (detection rate-limit counters)
 /storage/web/*
 

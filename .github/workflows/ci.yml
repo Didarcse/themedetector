@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - feature/plugin-detection
+  pull_request:
+    branches:
+      - main
+      - feature/plugin-detection
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: PHP 8.2 - Ubuntu
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: curl, dom, filter, json
+          coverage: none
+          tools: composer:v2
+
+      - name: Validate Composer files
+        run: composer validate --strict
+
+      - name: Install dependencies
+        run: composer install --prefer-dist --no-interaction --no-progress
+
+      - name: Check platform requirements
+        run: composer check-platform-reqs
+
+      - name: Run full PHPUnit suite
+        run: vendor/bin/phpunit --testsuite tests
+
+      - name: Run PHPStan
+        run: composer analyse
+
+      - name: Run PHPCS
+        run: composer cs-check
+
+      - name: Audit dependencies
+        run: composer audit

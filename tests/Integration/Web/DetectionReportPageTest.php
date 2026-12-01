@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Integration\Web;
 
 use App\Api\RateLimiter;
+use App\Api\WorkloadGuard;
 use App\Core\Application;
 use App\Core\Container;
 use App\Core\Dispatcher;
@@ -477,12 +478,16 @@ CSS;
             'web',
         );
 
+        $workloadGuard = new WorkloadGuard($storageDir . '/workload', WorkloadGuard::DEFAULT_MAX_CONCURRENT);
+        $container->set(WorkloadGuard::class, static fn (): WorkloadGuard => $workloadGuard);
+
         $container->set(
             DetectionController::class,
             static fn (Container $container): DetectionController => new DetectionController(
                 $container->get(DetectionService::class),
                 $webRateLimiter,
                 $container->get(CsrfGuard::class),
+                $workloadGuard,
             ),
         );
 

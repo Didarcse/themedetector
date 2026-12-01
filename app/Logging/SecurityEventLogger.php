@@ -30,6 +30,8 @@ final class SecurityEventLogger
 
     public const WEB_RATE_LIMIT_DENIED = 'web.rate_limit.denied';
 
+    public const WEB_WORKLOAD_REJECTED = 'web.workload.rejected';
+
     public const HTTP_SSRF_BLOCKED = 'http.ssrf.blocked';
 
     public const HTTP_REQUEST_FAILED = 'http.request.failed';
@@ -135,6 +137,19 @@ final class SecurityEventLogger
     {
         $this->log(self::API_WORKLOAD_REJECTED, [
             'status' => 429,
+            'reason' => 'workload_limit_reached',
+            'max_concurrent' => $maxConcurrent,
+        ]);
+    }
+
+    /**
+     * Log a web workload-concurrency denial.
+     */
+    public function webWorkloadRejected(int $maxConcurrent): void
+    {
+        $this->log(self::WEB_WORKLOAD_REJECTED, [
+            'status' => 429,
+            'tier' => 'web',
             'reason' => 'workload_limit_reached',
             'max_concurrent' => $maxConcurrent,
         ]);
@@ -270,6 +285,7 @@ final class SecurityEventLogger
             self::API_REQUEST_REJECTED,
             self::API_RATE_LIMIT_DENIED,
             self::API_WORKLOAD_REJECTED,
+            self::WEB_WORKLOAD_REJECTED,
             self::WEB_RATE_LIMIT_DENIED,
             self::HTTP_SSRF_BLOCKED,
             self::DETECTION_ENGINE_DEGRADED => LogLevel::WARNING,

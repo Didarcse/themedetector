@@ -201,6 +201,12 @@ changes an HTTP response or exposes an error to the client.
 - Client IP addresses are omitted from logs unless `LOG_HASH_KEY` is configured.
   With a key, the address is represented by an HMAC-SHA256 identifier. Keep the
   key secret; changing it makes previously logged identifiers non-comparable.
+- API authentication rejections are throttled by a dedicated fixed-window
+  logger limiter keyed only on `REMOTE_ADDR`. All rejection reasons share one
+  per-IP budget, so reason switching or spoofed forwarding headers cannot
+  create unlimited events. Throttling suppresses only the log event: the
+  request still receives the same `401`, and a limiter failure fails open
+  without changing the response.
 - `LOG_ENABLED`, `LOG_LEVEL`, and `LOG_HASH_KEY` control logging behavior.
   `LOG_RETENTION_DAYS` is a documentation target only: the application does not
   rotate or delete log files. Use an external cleanup mechanism and keep the

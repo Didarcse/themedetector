@@ -5,81 +5,80 @@ declare(strict_types=1);
 namespace App\Api;
 
 use InvalidArgumentException;
-use JsonException;
-use RuntimeException;
 
 /**
- * Dependency-free in-flight concurrency guard backed by atomic file locks.
+ * Host-global file-lock semaphore for expensive detection operations.
  *
- * WorkloadGuard caps how many detections may be in flight across the
- * application at the same time. A single counter file is read, incremented,
- * and written back under an exclusive flock, so concurrent requests cannot
- * race into a lost update. Counters expire after a bounded TTL so a crashed
- * request can never wedge the guard permanently.
+ * WorkloadGuard bounds the number of detections that may be in flight at the
+ * same time. It uses one exclusive advisory lock file per slot: a request
+ * atomically takes the first free slot with a non-blocking flock and holds
+ * that lock until the detection finishes. Because the operating system owns
+ * the lock, a crashed worker releases its slot automatically and a live owner
+ * can never have its slot reclaimed by a stale-TTL shortcut.
  *
  * Responsibilities:
  *
- * - Track the number of in-flight detections.
- * - Deny acquisition when the concurrency cap is reached.
- * - Recover automatically from stale counters via a TTL.
+ * - Admit at most maxConcurrent detections across every guarded entry point.
+ * - Deny acquisition immediately when no slot is free.
+ * - Release the held slot exactly once on success, failure, or early return.
+ * - Fail closed when the lock directory or any slot file is unusable.
  *
  * Design philosophy:
  *
- * - Dependency-free: PHP core file I/O only; no Composer dependencies.
- * - Race-safe: every read-modify-write happens under an exclusive lock.
- * - Fail closed: when the counter file cannot be opened the guard denies
- *   acquisition rather than allowing unbounded concurrency.
- * - Single-instance: the counter lives on the local filesystem, so the
- *   guard is only accurate for a single application instance.
- *
- * @see docs/api.md for the single-instance deployment limitation.
+ * - Atomic: every acquisition is a kernel-level flock, never a check-then-set
+ *   counter update.
+ * - Deadlock-free: only one slot is locked per request, and acquisition is
+ *   non-blocking, so a request never waits for another request.
+ * - Crash-safe: the OS releases locks when a process exits; no TTL is needed
+ *   and no active owner can be mistaken for a stale one.
+ * - Fail closed: if the storage directory or any slot file is unusable, or is
+ *   detected as a symlink substitution, acquire() returns false instead of
+ *   allowing unbounded concurrency.
+ * - Path-checked: the lock directory is resolved and each slot path is checked
+ *   before and after opening. PHP cannot make those checks atomic with fopen
+ *   on every platform, so slot files must never be replaced while workers are
+ *   active.
+ * - Host-global: all PHP workers on the same host sharing this local
+ *   filesystem directory share the cap. This is not cluster-global; multiple
+ *   hosts each maintain their own independent set of slot files.
+ * - Dependency-free: PHP core file I/O only.
  */
 final class WorkloadGuard
 {
+    /** Safe fallback when configuration is missing or out of range. */
+    public const DEFAULT_MAX_CONCURRENT = 10;
+
+    /** Hard upper bound on slot files opened during one acquisition. */
+    public const HARD_MAX_CONCURRENT = 64;
+
     private string $storageDir;
     private int $maxConcurrent;
-    private int $ttlSeconds;
 
-    /** @var \Closure(): int */
-    private \Closure $clock;
+    /** @var resource|null The exclusive handle for a successfully held slot. */
+    private $activeHandle = null;
 
     /**
      * Create a workload guard.
      *
-     * @param string         $storageDir    The directory holding the counter
-     *                                      file.
-     * @param int            $maxConcurrent The maximum concurrent
-     *                                      detections, 0 disables the guard.
-     * @param int            $ttlSeconds    Seconds after which a stale
-     *                                      counter is reset.
-     * @param \Closure():int $clock         The clock used for expiry math,
-     *                                      injectable for deterministic
-     *                                      tests.
+     * @param string $storageDir    Directory holding one lock file per slot.
+     * @param int    $maxConcurrent Hard concurrency cap; must be 1..64.
+     *
+     * @throws InvalidArgumentException When the cap is outside the safe range.
      */
-    public function __construct(
-        string $storageDir,
-        int $maxConcurrent,
-        int $ttlSeconds = 120,
-        ?\Closure $clock = null,
-    ) {
-        if ($maxConcurrent < 0) {
-            throw new InvalidArgumentException('Max concurrent must not be negative.');
-        }
-
-        if ($ttlSeconds < 1) {
-            throw new InvalidArgumentException('Guard TTL must be at least 1 second.');
+    public function __construct(string $storageDir, int $maxConcurrent)
+    {
+        if ($maxConcurrent < 1 || $maxConcurrent > self::HARD_MAX_CONCURRENT) {
+            throw new InvalidArgumentException(
+                'Max concurrent detections must be between 1 and ' . self::HARD_MAX_CONCURRENT . '.',
+            );
         }
 
         $this->storageDir = rtrim($storageDir, '/\\');
         $this->maxConcurrent = $maxConcurrent;
-        $this->ttlSeconds = $ttlSeconds;
-        $this->clock = $clock ?? static fn (): int => time();
     }
 
     /**
      * Return the configured concurrency cap.
-     *
-     * @return int The maximum concurrent detections, 0 when disabled.
      */
     public function maxConcurrent(): int
     {
@@ -87,161 +86,219 @@ final class WorkloadGuard
     }
 
     /**
-     * Try to acquire a detection slot.
+     * Try to acquire one detection slot without waiting.
      *
-     * When the concurrency cap is reached, false is returned and the
-     * counter is left untouched. The counter file is created on first use.
+     * All slot files are opened first. If any of them is unusable, no slot is
+     * taken and false is returned, so a partially readable semaphore cannot
+     * silently raise the effective limit.
      *
-     * @return bool True when a slot was acquired, false when the guard is
-     *              at capacity.
+     * @return bool True when this guard instance now holds exactly one slot.
      */
     public function acquire(): bool
     {
-        if ($this->maxConcurrent < 1) {
-            return true;
-        }
-
-        $file = $this->counterFile();
-
-        $handle = $this->openFile($file);
-
-        if ($handle === null) {
+        if ($this->activeHandle !== null) {
             return false;
         }
 
+        $storageDir = $this->resolveStorageDirectory();
+
+        if ($storageDir === null) {
+            return false;
+        }
+
+        /** @var list<resource> $handles */
+        $handles = [];
+
         try {
-            flock($handle, LOCK_EX);
+            for ($slot = 1; $slot <= $this->maxConcurrent; $slot++) {
+                $handle = $this->openSlot($storageDir, $slot);
 
-            $record = $this->decode(stream_get_contents($handle) ?: '');
-            $now = ($this->clock)();
+                if ($handle === null) {
+                    return false;
+                }
 
-            if ($record['count'] >= $this->maxConcurrent && $record['expiresAt'] >= $now) {
-                flock($handle, LOCK_UN);
-
-                return false;
+                $handles[] = $handle;
             }
 
-            $this->persist($handle, [
-                'count' => $record['count'] + 1,
-                'expiresAt' => $now + $this->ttlSeconds,
-            ]);
+            foreach ($handles as $handle) {
+                if (@flock($handle, LOCK_EX | LOCK_NB)) {
+                    $this->activeHandle = $handle;
 
-            flock($handle, LOCK_UN);
+                    return true;
+                }
+            }
 
-            return true;
+            return false;
         } finally {
-            fclose($handle);
+            foreach ($handles as $handle) {
+                if ($handle !== $this->activeHandle && is_resource($handle)) {
+                    fclose($handle);
+                }
+            }
         }
     }
 
     /**
-     * Release a previously acquired detection slot.
+     * Release the slot held by this guard instance, if any.
      *
-     * Safe to call when the guard is disabled. The counter is decremented
-     * but never drops below zero.
+     * Safe to call more than once. It only unlocks the handle this instance
+     * acquired, so a duplicate or failed release cannot free another
+     * request's slot.
      */
     public function release(): void
     {
-        if ($this->maxConcurrent < 1) {
-            return;
-        }
-
-        $file = $this->counterFile();
-
-        $handle = $this->openFile($file);
+        $handle = $this->activeHandle;
 
         if ($handle === null) {
             return;
         }
 
-        try {
-            flock($handle, LOCK_EX);
+        $this->activeHandle = null;
 
-            $record = $this->decode(stream_get_contents($handle) ?: '');
-
-            $this->persist($handle, [
-                'count' => max(0, $record['count'] - 1),
-                'expiresAt' => $record['expiresAt'],
-            ]);
-
-            flock($handle, LOCK_UN);
-        } finally {
-            fclose($handle);
-        }
-    }
-
-    /**
-     * Resolve the counter file path.
-     *
-     * @return string The absolute counter file path.
-     *
-     * @throws RuntimeException When the storage directory cannot be created.
-     */
-    private function counterFile(): string
-    {
-        if (!is_dir($this->storageDir) && !@mkdir($this->storageDir, 0755, true) && !is_dir($this->storageDir)) {
-            throw new RuntimeException(sprintf('Cannot create workload directory "%s".', $this->storageDir));
+        if (!is_resource($handle)) {
+            return;
         }
 
-        return $this->storageDir . DIRECTORY_SEPARATOR . 'active.json';
+        @flock($handle, LOCK_UN);
+        fclose($handle);
     }
 
     /**
-     * Open the counter file for reading and writing.
+     * Resolve and validate the directory that holds the slot files.
      *
-     * @param string $file The counter file path.
-     *
-     * @return resource|null The open file handle, or null when the file
-     *                       cannot be opened.
+     * A symlinked directory is rejected. Otherwise the resolved path is used
+     * so every worker configured with the same absolute path converges on the
+     * same directory even when an intermediate component is a symlink.
      */
-    private function openFile(string $file)
+    private function resolveStorageDirectory(): ?string
     {
-        $handle = @fopen($file, 'c+');
+        $directory = $this->storageDir;
 
-        return $handle === false ? null : $handle;
+        if ($directory === '') {
+            return null;
+        }
+
+        @clearstatcache(true, $directory);
+
+        if (is_link($directory)) {
+            return null;
+        }
+
+        if (!is_dir($directory) && !@mkdir($directory, 0755, true) && !is_dir($directory)) {
+            return null;
+        }
+
+        @clearstatcache(true, $directory);
+
+        if (is_link($directory)) {
+            return null;
+        }
+
+        $resolved = realpath($directory);
+
+        if ($resolved === false || !is_dir($resolved)) {
+            return null;
+        }
+
+        @clearstatcache(true, $resolved);
+
+        return is_link($resolved) ? null : rtrim($resolved, '/\\');
     }
 
     /**
-     * Decode a persisted counter record.
+     * Open the lock file for one slot.
      *
-     * A missing or corrupt record falls back to an idle counter.
+     * The file is opened in c mode so it is created when missing and never
+     * truncated. Symlinked or non-regular slot paths are rejected. A post-open
+     * canonical/inode check narrows (but cannot portably eliminate) the window
+     * between validation and opening.
      *
-     * @param string $contents The raw file contents.
-     *
-     * @return array{count: int, expiresAt: int} The decoded record.
+     * @return resource|null The open handle, or null when storage is unusable.
      */
-    private function decode(string $contents): array
+    private function openSlot(string $storageDir, int $slot)
     {
-        $decoded = json_decode($contents, true);
+        $path = $storageDir . DIRECTORY_SEPARATOR . sprintf('slot-%03d.lock', $slot);
+
+        @clearstatcache(true, $path);
+
+        if (is_link($path) || (file_exists($path) && !is_file($path))) {
+            return null;
+        }
+
+        $handle = @fopen($path, 'c');
+
+        if ($handle === false) {
+            return null;
+        }
+
+        @clearstatcache(true, $path);
+        $canonical = realpath($path);
 
         if (
-            !is_array($decoded)
-            || !is_int($decoded['count'] ?? null)
-            || !is_int($decoded['expiresAt'] ?? null)
+            is_link($path)
+            || !is_file($path)
+            || $canonical === false
+            || !$this->pathsMatch($path, $canonical)
+            || !$this->handleMatchesPath($handle, $path)
         ) {
-            return ['count' => 0, 'expiresAt' => 0];
+            fclose($handle);
+
+            return null;
         }
 
-        return ['count' => $decoded['count'], 'expiresAt' => $decoded['expiresAt']];
+        return $handle;
     }
 
     /**
-     * Persist a counter record under the held lock.
-     *
-     * @param resource                  $handle The open file handle.
-     * @param array{count: int, expiresAt: int} $record The record to persist.
+     * Compare two paths using the target platform's path semantics.
      */
-    private function persist(mixed $handle, array $record): void
+    private function pathsMatch(string $expected, string $actual): bool
     {
-        try {
-            $encoded = json_encode($record, JSON_THROW_ON_ERROR);
-        } catch (JsonException $exception) {
-            throw new RuntimeException('Cannot encode workload record.', previous: $exception);
+        $normalise = static function (string $path): string {
+            return rtrim(str_replace('\\', '/', $path), '/');
+        };
+
+        $expectedPath = $normalise($expected);
+        $actualPath = $normalise($actual);
+
+        if (DIRECTORY_SEPARATOR === '\\') {
+            return strcasecmp($expectedPath, $actualPath) === 0;
         }
 
-        rewind($handle);
-        ftruncate($handle, 0);
-        fwrite($handle, $encoded);
-        fflush($handle);
+        return $expectedPath === $actualPath;
+    }
+
+    /**
+     * Confirm that the opened handle still refers to the validated path.
+     *
+     * Device/inode metadata is authoritative where the platform exposes it.
+     * Some platforms report no inode, so the canonical-path and symlink checks
+     * remain the portable fallback on those systems.
+     *
+     * @param resource $handle
+     */
+    private function handleMatchesPath($handle, string $path): bool
+    {
+        $opened = @fstat($handle);
+        $onDisk = @lstat($path);
+
+        if (!is_array($opened) || !is_array($onDisk)) {
+            return false;
+        }
+
+        $openedDevice = (int) $opened['dev'];
+        $onDiskDevice = (int) $onDisk['dev'];
+        $openedInode = (int) $opened['ino'];
+        $onDiskInode = (int) $onDisk['ino'];
+
+        if ($openedDevice !== $onDiskDevice) {
+            return false;
+        }
+
+        if ($openedInode === 0 || $onDiskInode === 0) {
+            return true;
+        }
+
+        return $openedInode === $onDiskInode;
     }
 }

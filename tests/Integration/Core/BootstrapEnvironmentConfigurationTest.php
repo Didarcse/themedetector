@@ -14,12 +14,14 @@ use PHPUnit\Framework\TestCase;
 #[BackupGlobals(true)]
 final class BootstrapEnvironmentConfigurationTest extends TestCase
 {
+    private const DETECT_MAX_CONCURRENT = 'DETECT_MAX_CONCURRENT';
     private const API_MAX_CONCURRENT = 'API_MAX_CONCURRENT';
     private const WEB_LIMIT = 'WEB_DETECT_LIMIT';
     private const WEB_WINDOW = 'WEB_DETECT_WINDOW';
 
     protected function setUp(): void
     {
+        $this->clearEnvironment(self::DETECT_MAX_CONCURRENT);
         $this->clearEnvironment(self::API_MAX_CONCURRENT);
         $this->clearEnvironment(self::WEB_LIMIT);
         $this->clearEnvironment(self::WEB_WINDOW);
@@ -27,6 +29,7 @@ final class BootstrapEnvironmentConfigurationTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->clearEnvironment(self::DETECT_MAX_CONCURRENT);
         $this->clearEnvironment(self::API_MAX_CONCURRENT);
         $this->clearEnvironment(self::WEB_LIMIT);
         $this->clearEnvironment(self::WEB_WINDOW);
@@ -67,17 +70,56 @@ final class BootstrapEnvironmentConfigurationTest extends TestCase
         );
     }
 
-    public function test_bootstrap_reads_zero_max_concurrent_from_env_superglobal(): void
+    public function test_bootstrap_reads_canonical_max_concurrent_from_env_superglobal(): void
+    {
+        $_ENV[self::DETECT_MAX_CONCURRENT] = '7';
+
+        self::assertSame(7, $this->guardMaxConcurrent());
+    }
+
+    public function test_bootstrap_uses_legacy_max_concurrent_when_canonical_variable_is_missing(): void
+    {
+        $_ENV[self::API_MAX_CONCURRENT] = '5';
+
+        self::assertSame(5, $this->guardMaxConcurrent());
+    }
+
+    public function test_canonical_max_concurrent_takes_precedence_over_legacy_variable(): void
+    {
+        $_ENV[self::DETECT_MAX_CONCURRENT] = '3';
+        $_ENV[self::API_MAX_CONCURRENT] = '8';
+
+        self::assertSame(3, $this->guardMaxConcurrent());
+    }
+
+    public function test_valid_canonical_max_concurrent_ignores_malformed_legacy_variable(): void
+    {
+        $_ENV[self::DETECT_MAX_CONCURRENT] = '4';
+        $_ENV[self::API_MAX_CONCURRENT] = 'not-an-integer';
+
+        self::assertSame(4, $this->guardMaxConcurrent());
+    }
+
+    public function test_max_concurrent_uses_the_safe_default_when_both_variables_are_missing(): void
+    {
+        self::assertSame(
+            WorkloadGuard::DEFAULT_MAX_CONCURRENT,
+            $this->guardMaxConcurrent(),
+        );
+    }
+
+    public function test_zero_max_concurrent_falls_back_to_the_safe_default(): void
     {
         $_ENV[self::API_MAX_CONCURRENT] = '0';
 
-        $guard = $this->bootstrapContainer()->get(WorkloadGuard::class);
-        self::assertInstanceOf(WorkloadGuard::class, $guard);
+        self::assertSame(WorkloadGuard::DEFAULT_MAX_CONCURRENT, $this->guardMaxConcurrent());
+    }
 
-        self::assertSame(
-            0,
-            $this->readIntegerProperty(new \ReflectionClass($guard), $guard, 'maxConcurrent'),
-        );
+    public function test_out_of_range_max_concurrent_falls_back_to_the_safe_default(): void
+    {
+        $_ENV[self::DETECT_MAX_CONCURRENT] = (string) (WorkloadGuard::HARD_MAX_CONCURRENT + 1);
+
+        self::assertSame(WorkloadGuard::DEFAULT_MAX_CONCURRENT, $this->guardMaxConcurrent());
     }
 
     public function test_bootstrap_rejects_non_integer_web_limit(): void
@@ -116,6 +158,14 @@ final class BootstrapEnvironmentConfigurationTest extends TestCase
             'limit' => $this->readIntegerProperty($reflection, $limiter, 'limit'),
             'window' => $this->readIntegerProperty($reflection, $limiter, 'windowSeconds'),
         ];
+    }
+
+    private function guardMaxConcurrent(): int
+    {
+        $guard = $this->bootstrapContainer()->get(WorkloadGuard::class);
+        self::assertInstanceOf(WorkloadGuard::class, $guard);
+
+        return $guard->maxConcurrent();
     }
 
     private function bootstrapContainer(): Container

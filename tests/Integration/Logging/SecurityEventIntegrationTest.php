@@ -200,6 +200,41 @@ final class SecurityEventIntegrationTest extends TestCase
         self::assertSame(1, $records[0]['context']['max_concurrent']);
     }
 
+    public function test_web_workload_rejection_is_logged_once(): void
+    {
+        $this->kernel = ApiTestKernel::create(maxConcurrent: 1);
+
+        $guard = $this->kernel->container->get(WorkloadGuard::class);
+
+        self::assertInstanceOf(WorkloadGuard::class, $guard);
+        self::assertTrue($guard->acquire());
+
+        try {
+            $response = $this->kernel->handleRequest(
+                'POST',
+                '/detect',
+                ['url' => 'example.com'],
+                ['REMOTE_ADDR' => '198.51.100.7'],
+            );
+        } finally {
+            $guard->release();
+        }
+
+        self::assertSame(429, $response->status());
+
+        $records = $this->kernel->logger->recordsFor(SecurityEventLogger::WEB_WORKLOAD_REJECTED);
+
+        self::assertCount(1, $records);
+        self::assertSame(429, $records[0]['context']['status']);
+        self::assertSame('web', $records[0]['context']['tier']);
+        self::assertSame('workload_limit_reached', $records[0]['context']['reason']);
+        self::assertSame(1, $records[0]['context']['max_concurrent']);
+        self::assertSame(
+            [],
+            $this->kernel->logger->recordsFor(SecurityEventLogger::API_WORKLOAD_REJECTED),
+        );
+    }
+
     public function test_transport_failure_is_logged_without_the_raw_target(): void
     {
         $client = new class implements HttpClientInterface {

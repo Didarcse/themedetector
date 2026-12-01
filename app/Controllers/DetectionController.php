@@ -6,6 +6,7 @@ namespace App\Controllers;
 
 use App\Api\RateLimitResult;
 use App\Api\RateLimiter;
+use App\Api\WorkloadGuard;
 use App\Core\Request;
 use App\Core\Response;
 use App\Domain\DetectionReport\DetectionError;
@@ -58,6 +59,7 @@ final class DetectionController
         private readonly DetectionService $service,
         private readonly RateLimiter $webRateLimiter,
         private readonly CsrfGuard $csrf,
+        private readonly WorkloadGuard $workloadGuard,
         private readonly ?SecurityEventLogger $eventLogger = null,
     ) {
     }
@@ -85,7 +87,17 @@ final class DetectionController
             return $this->rateLimitResponse($url, $rate);
         }
 
-        $report = $this->service->detect($url);
+        if (!$this->workloadGuard->acquire()) {
+            $this->eventLogger?->webWorkloadRejected($this->workloadGuard->maxConcurrent());
+
+            return $this->workloadLimitResponse($url);
+        }
+
+        try {
+            $report = $this->service->detect($url);
+        } finally {
+            $this->workloadGuard->release();
+        }
 
         return Response::html(view('report', [
             'report' => $report,
@@ -136,6 +148,43 @@ final class DetectionController
             429,
             ['Retry-After' => (string) $rate->retryAfterSeconds()],
         );
+    }
+
+    /**
+     * Render the report page as a 429 workload-capacity response.
+     *
+     * The same report view used for rate limits and invalid URLs is reused, so
+     * a busy server never breaks the page frame. Detection is not executed and
+     * no slot is held when this response is produced.
+     *
+     * @param string $url The submitted URL for page repopulation.
+     *
+     * @return Response The 429 response.
+     */
+    private function workloadLimitResponse(string $url): Response
+    {
+        $message = 'The server is busy. Try again later.';
+
+        $report = new DetectionReport(
+            websiteInformation: new WebsiteInformation(url: '', finalUrl: '', statusCode: 0),
+            errors: [
+                new DetectionError(
+                    code: 'workload_limit_reached',
+                    message: $message,
+                    source: self::class,
+                ),
+            ],
+        );
+
+        $model = DetectionReportViewModel::fromReport($report, $url);
+
+        return Response::html(view('report', [
+            'report' => $model,
+            'pageTitle' => 'Server Busy',
+            'pageDescription' => $message,
+            'robots' => 'noindex, nofollow',
+            'activeNav' => 'home',
+        ], 'layouts.app'), 429);
     }
 
     /**

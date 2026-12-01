@@ -166,6 +166,17 @@ HTML;
      *                                                 per-IP request limit.
      * @param int                      $webWindowSeconds The web `/detect`
      *                                                 window length.
+     * @param int                      $authLogLimit    Auth rejection log
+     *                                                 events per IP/window.
+     * @param int                      $authLogWindowSeconds Auth rejection
+     *                                                 log window length.
+     * @param RateLimiter|null         $authLogLimiter  An optional limiter
+     *                                                 replacement (used to
+     *                                                 simulate storage
+     *                                                 failure).
+     * @param WorkloadGuard|null       $workloadGuard   An optional guard
+     *                                                 replacement shared by
+     *                                                 web and API detection.
      *
      * @return self The booted test kernel.
      */
@@ -182,6 +193,10 @@ HTML;
         ?string $stylesheetCss = null,
         int $webLimit = 1000,
         int $webWindowSeconds = 3600,
+        int $authLogLimit = 100,
+        int $authLogWindowSeconds = 3600,
+        ?RateLimiter $authLogLimiter = null,
+        ?WorkloadGuard $workloadGuard = null,
     ): self {
         $application = new Application();
         $container = $application->container();
@@ -307,6 +322,8 @@ HTML;
 
         $storageDir = sys_get_temp_dir() . '/api-test-' . uniqid('', true);
 
+        $workloadGuard ??= new WorkloadGuard($storageDir . '/workload', $maxConcurrent);
+
         $container->set(
             DetectionService::class,
             static fn (Container $container): DetectionService => new DetectionService(
@@ -328,6 +345,7 @@ HTML;
                 $container->get(DetectionService::class),
                 $webRateLimiter,
                 $container->get(CsrfGuard::class),
+                $workloadGuard,
                 $container->get(SecurityEventLogger::class),
             ),
         );
@@ -380,14 +398,17 @@ HTML;
             $now === null ? null : static fn (): int => $now,
         );
 
+        $authLogLimiter ??= new RateLimiter(
+            $storageDir . '/rate-limit/auth-log',
+            $authLogLimit,
+            $authLogWindowSeconds,
+            'api-auth-log',
+            $now === null ? null : static fn (): int => $now,
+        );
+
         $container->set(
             WorkloadGuard::class,
-            static fn (): WorkloadGuard => new WorkloadGuard(
-                $storageDir . '/workload',
-                $maxConcurrent,
-                120,
-                $now === null ? null : static fn (): int => $now,
-            ),
+            static fn (): WorkloadGuard => $workloadGuard,
         );
 
         $container->set(
@@ -402,6 +423,7 @@ HTML;
                 $keyedLimiter,
                 $container->get(WorkloadGuard::class),
                 $container->get(SecurityEventLogger::class),
+                $authLogLimiter,
             ),
         );
 

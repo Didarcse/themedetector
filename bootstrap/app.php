@@ -259,6 +259,29 @@ $container->set(
 $storageDir = dirname(__DIR__) . '/storage';
 
 /*
+ * Global detection concurrency guard. One shared instance is injected into
+ * both the web /detect and API /api/v1/detect boundaries so their in-flight
+ * work counts against the same host-wide slot pool. DETECT_MAX_CONCURRENT is
+ * canonical; API_MAX_CONCURRENT remains a legacy fallback. Values outside the
+ * safe 1..64 range fall back to the default rather than disabling the guard.
+ */
+$maxConcurrent = Environment::get('DETECT_MAX_CONCURRENT') !== null
+    ? Environment::int('DETECT_MAX_CONCURRENT', WorkloadGuard::DEFAULT_MAX_CONCURRENT)
+    : Environment::int('API_MAX_CONCURRENT', WorkloadGuard::DEFAULT_MAX_CONCURRENT);
+
+if ($maxConcurrent < 1 || $maxConcurrent > WorkloadGuard::HARD_MAX_CONCURRENT) {
+    $maxConcurrent = WorkloadGuard::DEFAULT_MAX_CONCURRENT;
+}
+
+$container->set(
+    WorkloadGuard::class,
+    static fn (): WorkloadGuard => new WorkloadGuard(
+        $storageDir . '/workload',
+        $maxConcurrent,
+    ),
+);
+
+/*
  * Session and CSRF services. The session manager is registered lazily so it
  * can read the current Request (set by the HTTP entry point) and enforce a
  * Secure cookie whenever the request is genuinely HTTPS. No session is
@@ -317,6 +340,7 @@ $container->set(
         $container->get(DetectionService::class),
         $container->get('web.rate_limiter'),
         $container->get(CsrfGuard::class),
+        $container->get(WorkloadGuard::class),
         $container->get(SecurityEventLogger::class),
     ),
 );
@@ -382,13 +406,26 @@ $container->set(
     ),
 );
 
+/*
+ * Dedicated auth-rejection logging limiter. It shares no storage or namespace
+ * with the API request limiters and consumes one budget per trusted client IP
+ * across all rejection reasons. Throttling suppresses only the security event;
+ * a limiter failure is caught by the controller so authentication is unchanged.
+ */
 $container->set(
-    WorkloadGuard::class,
-    static fn (): WorkloadGuard => new WorkloadGuard(
-        $storageDir . '/api/workload',
-        Environment::int('API_MAX_CONCURRENT', 10),
+    'api.auth_log_limiter',
+    static fn (): RateLimiter => new RateLimiter(
+        $storageDir . '/api/auth-log-limit',
+        Environment::int('API_AUTH_LOG_LIMIT', 10),
+        Environment::int('API_AUTH_LOG_WINDOW', 900),
+        'api-auth-log',
     ),
 );
+
+/*
+ * The global WorkloadGuard registered above is shared with the API boundary;
+ * no API-only guard instance is created here.
+ */
 
 $container->set(
     ApiV1DetectionController::class,
@@ -402,6 +439,7 @@ $container->set(
         $container->get('api.rate_limiter.keyed'),
         $container->get(WorkloadGuard::class),
         $container->get(SecurityEventLogger::class),
+        $container->get('api.auth_log_limiter'),
     ),
 );
 

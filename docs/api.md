@@ -289,6 +289,24 @@ X-RateLimit-Remaining: 0
 Retry-After: 812
 ```
 
+### Authentication rejection logging limit
+
+Authentication rejection events (`api.auth.rejected`) have their own dedicated
+fixed-window limiter. It is entirely independent of the two request limiters
+above: separate storage (`storage/api/auth-log-limit`), namespace
+(`api-auth-log`), and environment variables. One shared per-IP budget covers
+all rejection reasons (`missing_api_key`, `invalid_authorization_scheme`, and
+`invalid_api_key`), so changing the reason cannot reset it. Only `REMOTE_ADDR`
+is used as the identity; `X-Forwarded-For` and other client-controlled headers
+are ignored.
+
+Defaults are `API_AUTH_LOG_LIMIT=10` events per `API_AUTH_LOG_WINDOW=900`
+seconds. Throttling suppresses only the log event: the request still receives
+the same `401`, authentication is never bypassed, and the normal API limiters
+are untouched. No rate-limit headers are added to these `401` responses. If the
+limiter storage fails, the event is still attempted and the authentication
+response is unchanged (logging remains fail-open).
+
 ### Web `/detect` rate limit
 
 The public web detection form (`POST /detect`) is covered by a **separate**
@@ -311,13 +329,49 @@ responses that carry the token are sent with `Cache-Control: no-store` and
 `Vary: Cookie`. The JSON API (`POST /api/v1/detect`) is CSRF-exempt and uses API
 keys instead.
 
-### Concurrency guard
+### Global concurrency guard
 
-A separate in-flight guard caps concurrent detections (`API_MAX_CONCURRENT`,
-default `10`, `0` disables). When at capacity the request is rejected with
-`429 rate_limited` and message "The server is busy. Try again later." The guard
-recovers from crashed requests via a bounded TTL and fails closed when its
-counter file cannot be opened.
+A single host-global guard caps simultaneous expensive detections across
+**both** `POST /detect` and `POST /api/v1/detect`
+(`DETECT_MAX_CONCURRENT`, default `10`, valid range `1`–`64`). The legacy
+`API_MAX_CONCURRENT` is accepted only as a fallback when the canonical variable
+is unset. Non-positive or out-of-range integers fall back to `10`; there is no
+setting that disables the guard.
+
+The guard creates one advisory lock file per slot under `storage/workload`.
+Acquisition takes the first free slot with a non-blocking `flock`, so it is
+atomic, never waits, and cannot exceed the hard limit. The slot is held until
+the detection finishes and released in a `finally` block. If a worker crashes,
+the operating system releases its lock automatically; no TTL reclaim is used,
+so a live owner's slot can never be stolen.
+
+#### Hard deployment requirements
+
+The concurrency guard is supported only when all of the following hold:
+
+- `storage/workload` **must be on a local filesystem with reliable `flock`
+  support**. NFS, SMB/CIFS, generic network filesystems, and unsupported FUSE
+  mounts are not supported.
+- Lock files **must never be deleted, replaced, rotated, or cleaned** while any
+  worker may be active. Recreating a slot file creates a new inode and can turn
+  one logical slot into several independently lockable files.
+- All workers **must use the same absolute storage path** and compatible
+  filesystem permissions, including permission for the worker identity to
+  create the directory and slot files.
+- **Multi-host coordination is not provided.** With N independent hosts, the
+  effective cluster cap is N × `DETECT_MAX_CONCURRENT`. Horizontal scaling
+  requires a shared coordination store (future work).
+
+The guard rejects a symlinked lock directory or slot file when PHP can detect
+it. PHP cannot portably make path validation atomic with `fopen`, so the
+no-replacement rule above is part of the safety contract, not an optional
+maintenance detail.
+
+When every slot is busy, the API returns `429 rate_limited` with the message
+"The server is busy. Try again later." The web form renders its report page
+with HTTP `429` and error code `workload_limit_reached`. If the lock directory
+or any slot file cannot be opened, acquisition fails closed with the same
+response instead of proceeding unbounded.
 
 ---
 
@@ -444,8 +498,11 @@ by the `bootstrap/app.php` container wiring.
 | `API_ANON_WINDOW`      | `900`   | Anonymous window in seconds. |
 | `API_KEYED_LIMIT`      | `60`    | Per-key requests per window. |
 | `API_KEYED_WINDOW`     | `3600`  | Keyed window in seconds. |
+| `API_AUTH_LOG_LIMIT`   | `10`    | `api.auth.rejected` events per trusted client IP per window. |
+| `API_AUTH_LOG_WINDOW`  | `900`   | Auth rejection logging window in seconds. |
 | `API_CACHE_TTL`        | `300`   | Analysis cache TTL in seconds. |
-| `API_MAX_CONCURRENT`   | `10`    | Max concurrent detections (`0` disables). |
+| `DETECT_MAX_CONCURRENT` | `10`   | Host-global cap on simultaneous web + API detections (`1`–`64`). |
+| `API_MAX_CONCURRENT`   | `10`    | Legacy fallback for `DETECT_MAX_CONCURRENT`; cannot disable the guard. |
 | `WEB_DETECT_LIMIT`     | `10`    | Web `/detect` per-IP requests per window. |
 | `WEB_DETECT_WINDOW`    | `900`   | Web `/detect` window in seconds. |
 | `HTTP_MAX_RESPONSE_BYTES` | `5242880` | Outbound HTTP response-body size cap in bytes (5 MiB). Applied to every fetched resource across both HTTP clients; oversized responses fail closed as a transport failure. |
@@ -453,9 +510,10 @@ by the `bootstrap/app.php` container wiring.
 | `Request::DEFAULT_MAX_BODY_BYTES` (constant) | `16384` | Inbound API request-body cap in bytes (16 KiB). A fixed application constant, not environment-configurable. Oversized bodies fail closed with `413 payload_too_large` (see §4). |
 
 Numeric rate-limit, cache, and concurrency values must be integers; invalid
-values throw `InvalidArgumentException` when the affected service is first
-resolved, which currently surfaces as a generic HTTP 500 on the first request
-that uses that service. `API_MAX_CONCURRENT=0` disables the concurrency guard.
+non-integer values throw `InvalidArgumentException` when the affected service
+is first resolved, which currently surfaces as a generic HTTP 500 on the first
+request that uses that service. Concurrency values outside `1`–`64` (including
+`0`) fall back to the safe default of `10` instead of disabling the guard.
 
 An example is provided in `.env.example`.
 
@@ -463,14 +521,18 @@ An example is provided in `.env.example`.
 
 ## 10. Deployment limitations
 
-- **Single instance.** Rate-limit counters, the concurrency guard, and the cache
-  are local-filesystem based. Accuracy is guaranteed for one application
-  instance only; horizontal scaling needs a shared store (documented future
-  work).
+- **Single host for concurrency.** `storage/workload` uses local advisory file
+  locks shared by every PHP worker on the same host. It is host-global, not
+  cluster-global, and multi-host coordination is not provided. The hard
+  deployment requirements in the global concurrency guard section are mandatory;
+  with N hosts the effective cap is still N × `DETECT_MAX_CONCURRENT`.
+- **Single instance for counters/cache.** Rate-limit counters and the cache are
+  local-filesystem based and accurate for one application instance only.
 - **Storage directory.** The API writes under `storage/api/*` and
-  `storage/cache/api`; the web `/detect` limiter writes its counters under
-  `storage/web/rate-limit`. The process must be able to create those
-  directories.
+  `storage/cache/api`; the auth rejection logging limiter writes separate
+  counters under `storage/api/auth-log-limit`. The web `/detect` limiter writes
+  its counters under `storage/web/rate-limit`. The process must be able to
+  create those directories.
 - **No CORS.** Browsers calling the endpoint directly will be subject to
   same-origin policy; use a server-to-server client.
 

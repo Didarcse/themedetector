@@ -16,6 +16,7 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Logging\SecurityEventLogger;
 use App\Services\WebsiteReportAnalyzer;
+use Throwable;
 
 /**
  * Public API endpoint for website detection.
@@ -62,6 +63,11 @@ final class ApiV1DetectionController
      *                                                          guard.
      * @param SecurityEventLogger|null      $eventLogger       The security
      *                                                          event logger.
+     * @param RateLimiter|null              $authLogLimiter    The dedicated
+     *                                                          per-IP limiter
+     *                                                          for auth
+     *                                                          rejection
+     *                                                          events.
      */
     public function __construct(
         private ApiKeyStore $apiKeys,
@@ -73,6 +79,7 @@ final class ApiV1DetectionController
         private RateLimiter $keyedLimiter,
         private WorkloadGuard $guard,
         private ?SecurityEventLogger $eventLogger = null,
+        private ?RateLimiter $authLogLimiter = null,
     ) {
     }
 
@@ -223,7 +230,7 @@ final class ApiV1DetectionController
 
         if ($authorization === '') {
             if ($this->apiKeys->hasKeys()) {
-                $this->eventLogger?->apiAuthRejected('missing_api_key', false);
+                $this->logAuthRejection($request, 'missing_api_key', false);
 
                 return $this->json(
                     $this->presenter->error(
@@ -239,7 +246,7 @@ final class ApiV1DetectionController
         }
 
         if (preg_match('#^Bearer\s+(\S+)$#i', $authorization, $matches) !== 1) {
-            $this->eventLogger?->apiAuthRejected('invalid_authorization_scheme', true);
+            $this->logAuthRejection($request, 'invalid_authorization_scheme', true);
 
             return $this->json(
                 $this->presenter->error(
@@ -254,7 +261,7 @@ final class ApiV1DetectionController
         $key = $matches[1];
 
         if (!$this->apiKeys->validate($key)) {
-            $this->eventLogger?->apiAuthRejected('invalid_api_key', true);
+            $this->logAuthRejection($request, 'invalid_api_key', true);
 
             return $this->json(
                 $this->presenter->error(
@@ -270,10 +277,43 @@ final class ApiV1DetectionController
     }
 
     /**
-     * Resolve the client IP for anonymous rate limiting.
+     * Emit an auth rejection event within the dedicated per-IP log budget.
+     *
+     * Every rejection reason shares one budget for the trusted client IP, so
+     * switching reasons cannot reset the budget. Throttling suppresses only
+     * the event: it never changes the authentication result. A limiter failure
+     * fails open so the event is still attempted and the request continues.
+     *
+     * @param Request $request          The current request.
+     * @param string  $reason           The allowlisted rejection reason.
+     * @param bool    $hasAuthorization Whether an Authorization header was
+     *                                  present.
+     */
+    private function logAuthRejection(Request $request, string $reason, bool $hasAuthorization): void
+    {
+        if ($this->eventLogger === null) {
+            return;
+        }
+
+        if ($this->authLogLimiter !== null) {
+            try {
+                if (!$this->authLogLimiter->consume($this->clientIp($request))->allowed()) {
+                    return;
+                }
+            } catch (Throwable) {
+                // Fail open: logging must never break authentication.
+            }
+        }
+
+        $this->eventLogger->apiAuthRejected($reason, $hasAuthorization);
+    }
+
+    /**
+     * Resolve the trusted client IP for per-IP limiters.
      *
      * Only REMOTE_ADDR is trusted; forwarded headers are ignored so a
-     * client cannot spoof its identity.
+     * client cannot spoof its identity. The same value is used for the
+     * anonymous API limiter and the auth rejection log limiter.
      *
      * @param Request $request The current request.
      *
